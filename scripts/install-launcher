@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$applications"
+icon_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+install -D -m644 "$root/assets/brand/delphiscribe.svg" "$icon_dir/org.delphiscribe.DelphiScribe.svg"
+launcher="$(mktemp "$applications/.delphiscribe.XXXXXXXX")"
+trap 'rm -f -- "$launcher"' EXIT
+
+exec_path="$root/scripts/delphiscribe"
+exec_path=${exec_path//\\/\\\\\\\\}
+exec_path=${exec_path//\"/\\\\\"}
+exec_path=${exec_path//\$/\\\\\$}
+exec_path=${exec_path//\`/\\\\\`}
+exec_path=${exec_path//%/%%}
+cat > "$launcher" <<EOF_DESKTOP
+[Desktop Entry]
+Type=Application
+Name=DelphiScribe
+Comment=Local dictation settings
+Exec="$exec_path" settings
+Icon=org.delphiscribe.DelphiScribe
+Terminal=false
+Categories=Utility;Accessibility;
+Actions=LearnedWords;
+
+[Desktop Action LearnedWords]
+Name=Learned words
+Exec="$exec_path" settings --words
+EOF_DESKTOP
+chmod 644 "$launcher"
+mv -f -- "$launcher" "$applications/org.delphiscribe.DelphiScribe.desktop"
+
+cli="$HOME/.local/bin/delphiscribe"
+mkdir -p "$(dirname -- "$cli")"
+if [[ ! -e "$cli" && ! -L "$cli" ]]; then
+    ln -s -- "$root/scripts/delphiscribe" "$cli"
+fi

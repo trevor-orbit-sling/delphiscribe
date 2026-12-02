@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>../../assets/brand/delphiscribe.ico</ApplicationIcon>
+    <AssemblyName>DelphiScribe</AssemblyName>
+    <RootNamespace>DelphiScribe</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Content Include="../../assets/cabin-call-start.wav" Link="sounds/cabin-call-start.wav" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../assets/cabin-call-stop.wav" Link="sounds/cabin-call-stop.wav" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

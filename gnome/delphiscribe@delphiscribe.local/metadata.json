@@ -1,0 +1,9 @@
+{
+  "uuid": "delphiscribe@delphiscribe.local",
+  "name": "DelphiScribe",
+  "description": "Local hold-to-talk dictation and a voice-reactive window outline.",
+  "shell-version": [
+    "51"
+  ],
+  "version": 2
+}

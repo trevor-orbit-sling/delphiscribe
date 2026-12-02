@@ -1,0 +1,395 @@
+import AppKit
+import AVFoundation
+import ApplicationServices
+import Darwin
+
+@main
+@MainActor
+enum DelphiScribe {
+    static func main() {
+        signal(SIGPIPE, SIG_IGN)
+        let app = NSApplication.shared
+        let controller = Controller()
+        app.delegate = controller
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(controller) { app.run() }
+    }
+}
+
+@MainActor
+private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private struct Session {
+        let id: Int
+        let target: DictationTarget
+        var mayInsert = true
+        var recording = true
+        var level = 0.0
+        var needsRecovery = false
+    }
+
+    private let overlay = RecordingOverlay()
+    private let shortcut = Shortcut()
+    private var engine: EngineConnection?
+    private var ready = false
+    private var microphone: Microphone?
+    private var session: Session?
+    private var engineGeneration = 0
+    private var nextID = 1
+    private var timer: Timer?
+    private var targetPoll = 0
+    private var nextFrame: CGRect?
+    private var statusItem: NSStatusItem!
+    private var status: NSMenuItem!
+    private var copy: NSMenuItem!
+    private var palette: NSMenu = NSMenu()
+    private var particlesItem: NSMenuItem!
+    private var raw = ""
+    private var chime: NSSound?
+    private var color = RimColor(rawValue: UserDefaults.standard.string(forKey: "rimColor") ?? "") ?? .ice
+    private var particles = UserDefaults.standard.bool(forKey: "particles")
+    private var sounds = !UserDefaults.standard.bool(forKey: "muteChimes")
+    private var microphoneChanges: NSObjectProtocol?
+    private var applicationChanges: NSObjectProtocol?
+    private var screensLocked: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        configureMenu()
+        shortcut.shouldStart = { [weak self] in
+            guard let self else { return false }
+            return self.ready && self.session == nil && AXIsProcessTrusted() &&
+                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        }
+        shortcut.active = { [weak self] in self?.session != nil }
+        shortcut.onPress = { [weak self] in self?.start() }
+        shortcut.onRelease = { [weak self] in self?.finish() }
+        shortcut.onCancel = { [weak self] in self?.cancel() }
+        applicationChanges = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkTarget() }
+        }
+        screensLocked = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.markTargetChanged()
+                self?.finish()
+            }
+        }
+        microphoneChanges = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finish() }
+        }
+        reload()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        microphone?.stop()
+        endSession()
+        shortcut.detach()
+        engine?.stop()
+        if let applicationChanges { NSWorkspace.shared.notificationCenter.removeObserver(applicationChanges) }
+        if let screensLocked { NSWorkspace.shared.notificationCenter.removeObserver(screensLocked) }
+        if let microphoneChanges { NotificationCenter.default.removeObserver(microphoneChanges) }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        copy.isEnabled = !raw.isEmpty
+        for item in palette.items { item.state = item.title == color.rawValue ? .on : .off }
+        particlesItem.state = particles ? .on : .off
+        attachShortcutIfAllowed()
+    }
+
+    private func configureMenu() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let symbol = NSImage(systemSymbolName: "waveform", accessibilityDescription: "DelphiScribe")
+        statusItem.button?.image = symbol
+        statusItem.button?.setAccessibilityLabel("DelphiScribe")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        status = NSMenuItem(title: "Starting DelphiScribe", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        menu.addItem(item("Set Up Permissions…", #selector(requestPermissions)))
+        menu.addItem(item("Choose Local Model…", #selector(chooseModel)))
+        menu.addItem(item("Reload Engine", #selector(reload)))
+        menu.addItem(item("Getting Started", #selector(openGuide)))
+        menu.addItem(.separator())
+        for color in RimColor.allCases {
+            palette.addItem(item(color.rawValue, #selector(selectColor(_:))))
+        }
+        let colors = NSMenuItem(title: "Recording Color", action: nil, keyEquivalent: "")
+        colors.submenu = palette
+        menu.addItem(colors)
+        particlesItem = item("Particles", #selector(toggleParticles(_:)))
+        menu.addItem(particlesItem)
+        let chimes = item("Cabin Call Chimes", #selector(toggleChimes(_:)))
+        chimes.state = sounds ? .on : .off
+        menu.addItem(chimes)
+        copy = item("Copy Last Dictation", #selector(copyLast))
+        copy.isEnabled = false
+        menu.addItem(copy)
+        menu.addItem(.separator())
+        menu.addItem(item("Quit DelphiScribe", #selector(quit), key: "q"))
+        statusItem.menu = menu
+    }
+
+    private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    @objc private func requestPermissions() {
+        guard session == nil else { return }
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        _ = CGRequestListenEventAccess()
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.attachShortcutIfAllowed()
+                self?.refreshReadyStatus()
+            }
+        }
+        attachShortcutIfAllowed()
+    }
+
+    private func attachShortcutIfAllowed() {
+        if AXIsProcessTrusted(), CGPreflightListenEventAccess() { _ = shortcut.attach() }
+    }
+
+    @objc private func chooseModel() {
+        guard session == nil else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.message = "Choose the local Parakeet Unified English GGUF file."
+        picker.prompt = "Use Model"
+        NSApp.activate(ignoringOtherApps: true)
+        if picker.runModal() == .OK, let selected = picker.url {
+            UserDefaults.standard.set(selected.path, forKey: "model")
+            reload()
+        }
+    }
+
+    @objc private func reload() {
+        guard session == nil else { return }
+        ready = false
+        engineGeneration += 1
+        let generation = engineGeneration
+        engine?.stop()
+        engine = nil
+        let files = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let modelName = "parakeet-unified-en-0.6b-Q4_K_M.gguf"
+        let defaultModel = files.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/DelphiScribe/models/\(modelName)")
+        let model = (env["DELPHISCRIBE_LIVE_MODEL"] ?? UserDefaults.standard.string(forKey: "model"))
+            .map { URL(fileURLWithPath: $0) } ?? defaultModel
+        guard files.isReadableFile(atPath: model.path) else {
+            status.title = "Choose a local speech model"
+            return
+        }
+        let executable = env["DELPHISCRIBE_ENGINE"].map { URL(fileURLWithPath: $0) }
+            ?? Bundle.main.url(forAuxiliaryExecutable: "delphiscribe-engine")
+        let runtime = env["DELPHISCRIBE_RUNTIME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? Bundle.main.privateFrameworksURL
+        guard let executable, let runtime, files.isExecutableFile(atPath: executable.path) else {
+            status.title = "The local decoder is missing"
+            return
+        }
+        status.title = "Loading local speech model"
+        do {
+            engine = try EngineConnection(executable: executable, model: model, runtime: runtime) { [weak self] event in
+                DispatchQueue.main.async {
+                    guard let self, self.engineGeneration == generation else { return }
+                    self.receive(event)
+                }
+            }
+        } catch {
+            status.title = "The local decoder could not start"
+        }
+    }
+
+    private func refreshReadyStatus() {
+        guard ready else { return }
+        if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() ||
+            AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            status.title = "Set up recording permissions"
+        } else if !shortcut.attach() {
+            status.title = "Could not register F8"
+        } else {
+            status.title = "Hold F8 to dictate"
+        }
+    }
+
+    private func start() {
+        guard session == nil, ready, let engine, let target = DictationTarget() else {
+            if ready { status.title = "Focus an accessible text field first" }
+            return
+        }
+        let id = nextID
+        nextID = nextID == Int(UInt32.max) ? 1 : nextID + 1
+        session = Session(id: id, target: target)
+        nextFrame = target.frame
+        targetPoll = 0
+        engine.command("start", id: id)
+        do {
+            microphone = try Microphone { [weak self] pcm, level in
+                engine.audio(pcm, id: id)
+                DispatchQueue.main.async {
+                    guard self?.session?.id == id else { return }
+                    self?.session?.level = level
+                }
+            }
+        } catch {
+            engine.command("cancel", id: id)
+            endSession()
+            status.title = error.localizedDescription
+            return
+        }
+        status.title = "Recording locally"
+        play("cabin-call-start")
+        draw()
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.draw() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func finish() {
+        guard let current = session, current.recording else { return }
+        session?.recording = false
+        microphone?.stop()
+        microphone = nil
+        session?.level = 0
+        status.title = "Finishing dictation"
+        engine?.command("finish", id: current.id)
+        play("cabin-call-stop")
+    }
+
+    private func cancel() {
+        guard let id = session?.id else { return }
+        session?.recording = false
+        microphone?.stop()
+        microphone = nil
+        engine?.command("cancel", id: id)
+        endSession()
+        refreshReadyStatus()
+    }
+
+    private func receive(_ event: EngineEvent) {
+        switch event.event {
+        case "ready":
+            ready = true
+            attachShortcutIfAllowed()
+            refreshReadyStatus()
+        case "text":
+            guard event.id == session?.id, let current = session else { return }
+            if let full = event.full, !full.isEmpty { raw = full }
+            if let delta = event.delta, !delta.isEmpty,
+               !(current.mayInsert && current.target.insert(delta)) {
+                session?.needsRecovery = true
+                markTargetChanged()
+                status.title = "Dictation available in Copy Last Dictation"
+            }
+        case "finished":
+            guard event.id == session?.id else { return }
+            if let text = event.text, !text.isEmpty { raw = text }
+            let recover = session?.needsRecovery == true || event.needsRecovery == true
+            endSession()
+            refreshReadyStatus()
+            if recover { status.title = "Dictation available in Copy Last Dictation" }
+        case "error":
+            if event.id == nil || event.id == session?.id {
+                session?.recording = false
+                microphone?.stop()
+                microphone = nil
+                if let id = event.id { engine?.command("cancel", id: id) }
+                endSession()
+                if event.id == nil { ready = false }
+                status.title = event.message ?? "The local decoder stopped"
+            }
+        default:
+            break
+        }
+    }
+
+    private func endSession() {
+        timer?.invalidate()
+        timer = nil
+        session = nil
+        nextFrame = nil
+        overlay.drawLevel(0, recording: false, color: color, particles: particles)
+        overlay.orderOut(nil)
+    }
+
+    private func checkTarget() {
+        if let current = session, current.mayInsert, !current.target.isCurrent { markTargetChanged() }
+    }
+
+    private func markTargetChanged() {
+        guard session != nil else { return }
+        session?.mayInsert = false
+        session?.needsRecovery = true
+        overlay.orderOut(nil)
+    }
+
+    private func draw() {
+        targetPoll += 1
+        if targetPoll == 3 {
+            targetPoll = 0
+            checkTarget()
+            if session?.mayInsert == true { nextFrame = session?.target.frame }
+        }
+        guard let current = session, current.mayInsert, let nextFrame else {
+            overlay.orderOut(nil)
+            return
+        }
+        overlay.place(over: nextFrame)
+        overlay.drawLevel(current.level, recording: current.recording, color: color, particles: particles)
+    }
+
+    private func play(_ name: String) {
+        guard sounds, let url = Bundle.main.url(forResource: name, withExtension: "wav") else { return }
+        chime?.stop()
+        chime = NSSound(contentsOf: url, byReference: true)
+        chime?.volume = 0.55
+        chime?.play()
+    }
+
+    @objc private func selectColor(_ sender: NSMenuItem) {
+        color = RimColor(rawValue: sender.title) ?? .ice
+        UserDefaults.standard.set(color.rawValue, forKey: "rimColor")
+    }
+
+    @objc private func toggleParticles(_ sender: NSMenuItem) {
+        particles.toggle()
+        UserDefaults.standard.set(particles, forKey: "particles")
+        sender.state = particles ? .on : .off
+    }
+
+    @objc private func toggleChimes(_ sender: NSMenuItem) {
+        sounds.toggle()
+        UserDefaults.standard.set(!sounds, forKey: "muteChimes")
+        sender.state = sounds ? .on : .off
+    }
+
+    @objc private func copyLast() {
+        guard !raw.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(raw, forType: .string)
+    }
+
+    @objc private func openGuide() {
+        if let url = Bundle.main.url(forResource: "Getting Started", withExtension: "md") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+}

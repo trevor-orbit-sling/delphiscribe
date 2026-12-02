@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$root/target"
+gnome-extensions pack --force --extra-source=overlay.js --extra-source=wave.js \
+    --out-dir "$root/target" "$root/gnome/delphiscribe@delphiscribe.local"

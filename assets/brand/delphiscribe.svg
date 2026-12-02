@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>DelphiScribe</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#142D38"/>
+  <path d="M12 45 31 13 50 45H36l-4-8-5 13-4-9-3 4h-8" fill="none" stroke="#80DECF" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

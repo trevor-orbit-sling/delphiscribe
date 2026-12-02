@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
+    echo "The pinned runtime bundle targets Linux x86_64." >&2
+    exit 1
+fi
+mkdir -p .runtime
+stage="$(mktemp -d "$root/.runtime/install.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+
+download() {
+    local url=$1 checksum=$2 output=$3
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "$url" -o "$output"
+    printf '%s  %s\n' "$checksum" "$output" | sha256sum --check --status
+}
+
+if [[ ! -f .runtime/transcribe/lib/transcribe-link.json ]]; then
+    download https://github.com/handy-computer/transcribe.cpp/releases/download/v0.5.2/transcribe-native-0.5.2-linux-x86_64-cpu-vulkan.tar.gz \
+        f1180f3f4f533cceb2771931c6c4183f0f4e45443988892c9163dcfe656ac439 "$stage/transcribe.tar.gz"
+    mkdir "$stage/transcribe"
+    tar -xzf "$stage/transcribe.tar.gz" -C "$stage/transcribe" --strip-components=1
+    mkdir "$stage/transcribe/lib"
+    ln -s ../libtranscribe.so "$stage/transcribe/lib/libtranscribe.so"
+    printf '%s\n' '{"shared":true,"libraries":["transcribe"],"lib_dir":"lib"}' \
+        > "$stage/transcribe/lib/transcribe-link.json"
+    mv -T "$stage/transcribe" .runtime/transcribe
+fi
+
+if [[ ! -x .runtime/llama/llama-server ]]; then
+    download https://github.com/ggml-org/llama.cpp/releases/download/b12898/llama-b12898-bin-ubuntu-vulkan-x64.tar.gz \
+        5ac9dfaa6babf43ac43230d92a5e37b47e1421bf11c441c589e3f87c11ad7df9 "$stage/llama.tar.gz"
+    mkdir "$stage/llama"
+    tar -xzf "$stage/llama.tar.gz" -C "$stage/llama" --strip-components=1
+    mv -T "$stage/llama" .runtime/llama
+fi
+
+cargo build --release --locked

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+if [[ "$data_home" != /* ]]; then
+    data_home="$HOME/.local/share"
+fi
+models="$data_home/delphiscribe/models"
+model=parakeet-unified-en-0.6b-Q4_K_M.gguf
+checksum=a8bf3de2b393bd14ead5a858c3748d5e3b07a20fdeabdd3b498fba4f463fa929
+url="https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b1/$model"
+destination="$models/$model"
+
+has_expected_hash() {
+    printf '%s  %s\n' "$checksum" "$1" | sha256sum --check --status
+}
+
+mkdir -p -- "$models"
+if [[ -f "$destination" ]]; then
+    if has_expected_hash "$destination"; then
+        printf '%s\n' "$destination"
+        exit 0
+    fi
+    printf 'The existing Live English model differs from the pinned download. Move it or pass --asr-model explicitly.\n' >&2
+    exit 1
+fi
+
+staged="$(mktemp "$models/.parakeet.XXXXXXXX")"
+trap 'rm -f -- "$staged"' EXIT
+curl --proto '=https' --tlsv1.2 -fL --retry 2 "$url" -o "$staged"
+has_expected_hash "$staged"
+mv -n -- "$staged" "$destination"
+has_expected_hash "$destination"
+printf '%s\n' "$destination"

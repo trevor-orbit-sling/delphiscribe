@@ -1,0 +1,2 @@
+[env]
+TRANSCRIBE_DIR = { value = ".runtime/transcribe", relative = true }

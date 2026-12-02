@@ -1,0 +1,112 @@
+name: Desktop package candidates
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x64
+            target: x86_64-apple-darwin
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-engine
+      TRANSCRIBE_DIR: ${{ github.workspace }}/target/native-runtime
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Build the local speech engine
+        run: |
+          python3 platforms/fetch-runtime.py "macos-${{ matrix.arch }}" "$TRANSCRIBE_DIR"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
+          cargo +"$RUST_TOOLCHAIN" build --locked --release --target "${{ matrix.target }}" --manifest-path platforms/engine/Cargo.toml
+      - name: Package the native macOS app
+        run: |
+          bash platforms/macos/package.sh \
+            "$CARGO_TARGET_DIR/${{ matrix.target }}/release/delphiscribe-engine" \
+            "$TRANSCRIBE_DIR" "$GITHUB_WORKSPACE/target/packages"
+      - name: Verify the relocated engine
+        run: |
+          app="$GITHUB_WORKSPACE/target/packages/DelphiScribe.app/Contents"
+          "$app/MacOS/delphiscribe-engine" --runtime "$app/Frameworks" --probe-runtime
+          python3 platforms/smoke-engine.py "$app/MacOS/delphiscribe-engine" "$app/Frameworks"
+          codesign --verify --deep --strict "${app%/Contents}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: DelphiScribe-macos-${{ matrix.arch }}
+          path: |
+            target/packages/*.zip
+            target/packages/*.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-engine
+      TRANSCRIBE_DIR: ${{ github.workspace }}/target/native-runtime
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 8.0.x
+      - name: Build the local speech engine
+        shell: pwsh
+        run: |
+          python platforms/fetch-runtime.py windows-x64 $env:TRANSCRIBE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_TOOLCHAIN" build --locked --release --target x86_64-pc-windows-msvc --manifest-path platforms/engine/Cargo.toml
+      - name: Package the native Windows app
+        shell: pwsh
+        run: |
+          & platforms/windows/package.ps1 `
+            -Engine "$env:CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/delphiscribe-engine.exe" `
+            -Runtime $env:TRANSCRIBE_DIR -Destination "$env:GITHUB_WORKSPACE/target/packages"
+      - name: Verify the relocated engine
+        shell: pwsh
+        run: |
+          $archive = "$env:GITHUB_WORKSPACE/target/packages/DelphiScribe-windows-x64.zip"
+          $unpacked = "$env:RUNNER_TEMP/delphiscribe-smoke"
+          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+          $engine = (Get-ChildItem -LiteralPath $unpacked -Filter 'delphiscribe-engine.exe' -Recurse).FullName
+          if (-not $engine) { throw 'The package does not contain the DelphiScribe engine.' }
+          $runtime = Join-Path (Split-Path -Parent $engine) 'runtime'
+          & $engine --runtime $runtime --probe-runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python platforms/smoke-engine.py $engine $runtime
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: DelphiScribe-windows-x64
+          path: |
+            target/packages/*.zip
+            target/packages/*.sha256
+          if-no-files-found: error

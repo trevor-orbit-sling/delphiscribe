@@ -1,0 +1,556 @@
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
+
+import {Overlay} from './overlay.js';
+
+const SERVICE = 'org.delphiscribe.DelphiScribe';
+const PATH = '/org/delphiscribe/DelphiScribe';
+const SETTINGS_APP = 'org.delphiscribe.DelphiScribe.desktop';
+const NEXT_INTERVAL_US = 96_000;
+const PASTE_INTERVAL_US = 120_000;
+const MAX_CLIPBOARD_BYTES = 128 * 1024 * 1024;
+const TEXT_MIME = 'text/plain;charset=utf-8';
+const TEXT_FORMATS = new Set(['STRING', 'TEXT', 'UTF8_STRING', 'COMPOUND_TEXT']);
+const JOINED_SCRIPTS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const TERMINALS = new Set([
+    'org.gnome.terminal', 'gnome-terminal', 'gnome-terminal-server', 'org.gnome.ptyxis', 'ptyxis',
+    'org.gnome.console', 'kgx', 'com.mitchellh.ghostty', 'ghostty', 'kitty', 'alacritty',
+    'org.wezfurlong.wezterm', 'wezterm', 'foot', 'org.kde.konsole', 'konsole', 'xfce4-terminal',
+]);
+
+function call(owner, method, signature = '()', args = [], timeout = 30_000) {
+    return new Promise((resolve, reject) => {
+        Gio.DBus.session.call(owner, PATH, SERVICE, method, new GLib.Variant(signature, args),
+            null, Gio.DBusCallFlags.NO_AUTO_START, timeout, null, (bus, result) => {
+                try {
+                    const values = bus.call_finish(result).deepUnpack();
+                    resolve(values);
+                } catch (error) {
+                    reject(error);
+                }
+            });
+    });
+}
+
+function windowId(window) {
+    return window ? window.get_stable_sequence() : 0;
+}
+
+function isTerminal(...identifiers) {
+    return identifiers.some(name => TERMINALS.has(name?.toLowerCase().replace(/\.desktop$/, '')));
+}
+
+function unknownMethod(error) {
+    return Gio.DBusError.get_remote_error(error) === 'org.freedesktop.DBus.Error.UnknownMethod';
+}
+
+function fitText(text, preceding) {
+    if (!preceding || /\s$/u.test(preceding) || /^[\s\p{Pe}\p{Pf},.;:!?…%。，、；：！？]/u.test(text) ||
+        /[\p{Ps}\p{Pi}]$/u.test(preceding) ||
+        /^[’'](?:s|t|d|ll|re|ve|m)\b/iu.test(text) ||
+        (JOINED_SCRIPTS.test([...preceding].at(-1)) && JOINED_SCRIPTS.test([...text][0])))
+        return text;
+    return ` ${text}`;
+}
+
+function delay(ms) {
+    return new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
+}
+
+function snapshotFormat(selection, type, format) {
+    const output = Gio.MemoryOutputStream.new_resizable();
+    const cancellable = new Gio.Cancellable();
+    const timer = GLib.timeout_add_once(GLib.PRIORITY_DEFAULT, 1500, () => cancellable.cancel());
+    return new Promise((resolve, reject) => {
+        selection.transfer_async(type, format, MAX_CLIPBOARD_BYTES + 1, output, cancellable, (manager, result) => {
+            try {
+                manager.transfer_finish(result);
+                if (output.get_data_size() > MAX_CLIPBOARD_BYTES)
+                    throw new Error('Clipboard data exceeds the snapshot limit');
+                output.close(null);
+                resolve(Meta.SelectionSourceMemory.new(format, output.steal_as_bytes()));
+            } catch (error) {
+                reject(error);
+            }
+        });
+    }).finally(() => {
+        if (!cancellable.is_cancelled())
+            GLib.Source.remove(timer);
+    });
+}
+
+export default class DelphiScribe extends Extension {
+    enable() {
+        this._overlay = new Overlay();
+        this._tracker = Shell.WindowTracker.get_default();
+        this._hold = 0;
+        this._learnedWords = 0;
+        this._escape = 0;
+        this._session = null;
+        this._owner = null;
+        this._clipboard = null;
+        this._clipboardGeneration = 0;
+        this._lastPasteTime = 0;
+        const selection = global.display.get_selection();
+        this._signals = [
+            [global.display, global.display.connect('accelerator-activated', (_display, action) => {
+                if (action === this._hold)
+                    this._press();
+                else if (action === this._escape)
+                    this._cancel();
+                else if (action === this._learnedWords && !this._session)
+                    this._openLearnedWords();
+            })],
+            [global.display, global.display.connect('accelerator-deactivated', (_display, action) => {
+                if (action === this._hold)
+                    this._release();
+            })],
+            [global.display, global.display.connect('notify::focus-window', () => {
+                const session = this._session;
+                const focused = global.display.focus_window;
+                if (session && session.window !== focused && !session.targetChanged) {
+                    session.targetChanged = true;
+                    this._reportFocusLoss(session, windowId(focused));
+                }
+            })],
+            [selection, selection.connect('owner-changed', (_selection, selectionType) => {
+                if (selectionType === Meta.SelectionType.SELECTION_CLIPBOARD)
+                    this._clipboardGeneration++;
+            })],
+            [Main.sessionMode, Main.sessionMode.connect('updated', () => {
+                if (Main.sessionMode.isLocked)
+                    this._cancel();
+            })],
+            [Main.overview, Main.overview.connect('showing', () => this._cancel())],
+        ];
+        this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, SERVICE, Gio.BusNameWatcherFlags.NONE,
+            (_bus, _name, owner) => this._attach(owner),
+            () => this._detach());
+    }
+
+    disable() {
+        Gio.bus_unwatch_name(this._watch);
+        this._detach();
+        this._restoreClipboard();
+        for (const [object, signal] of this._signals)
+            object.disconnect(signal);
+        this._keyboard = null;
+        this._overlay.destroy();
+        this._overlay = null;
+    }
+
+    async _attach(owner) {
+        this._owner = owner;
+        try {
+            const [key] = await call(owner, 'Config');
+            if (owner !== this._owner)
+                return;
+            this._hold = this._grab(key, true);
+            this._streaming = !key.includes('<');
+            this._learnedWords = this._grab('<Super><Shift>d');
+            if (!this._hold)
+                Main.notify('DelphiScribe', 'The dictation shortcut is unavailable. Choose another key.');
+        } catch (error) {
+            if (owner === this._owner)
+                console.error(error);
+        }
+    }
+
+    _detach() {
+        this._cancel();
+        this._ungrab(this._hold);
+        this._ungrab(this._learnedWords);
+        this._hold = 0;
+        this._learnedWords = 0;
+        this._owner = null;
+    }
+
+    _openLearnedWords() {
+        const app = GioUnix.DesktopAppInfo.new(SETTINGS_APP);
+        if (app?.list_actions().includes('LearnedWords'))
+            app.launch_action('LearnedWords', null);
+        else
+            Main.notify('DelphiScribe', 'Open DelphiScribe Settings to manage learned words.');
+    }
+
+    _grab(key, notifyRelease = false) {
+        let flags = Meta.KeyBindingFlags.IGNORE_AUTOREPEAT;
+        if (notifyRelease)
+            flags |= Meta.KeyBindingFlags.TRIGGER_RELEASE;
+        const action = global.display.grab_accelerator(key, flags);
+        if (action)
+            Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NORMAL);
+        return action;
+    }
+
+    _ungrab(action) {
+        if (!action)
+            return;
+        Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NONE);
+        global.display.ungrab_accelerator(action);
+    }
+
+    async _press() {
+        const window = global.display.focus_window;
+        if (!window || !this._owner || this._session || Main.sessionMode.isLocked || Main.overview.visible)
+            return;
+        const wmClass = window.get_wm_class();
+        const instance = window.get_wm_class_instance();
+        const tracked = this._tracker.get_window_app(window)?.get_id();
+        const app = tracked && !tracked.startsWith('window:') ? tracked : wmClass || instance || '';
+        const session = {
+            window, app, pid: Math.max(0, window.get_pid()), owner: this._owner, token: null,
+            released: false, levelTimer: 0, nextPoll: 0, nextRequest: null, delivery: Promise.resolve(),
+            precedingPaste: '', targetChanged: false, pasteSuppressed: false,
+            terminal: isTerminal(app, wmClass, instance),
+        };
+        this._session = session;
+        session.closed = window.connect('unmanaged', () => this._cancel());
+        this._escape = this._grab('Escape');
+        this._overlay.show(window, 'recording');
+        try {
+            const [token] = await call(session.owner, 'StartWithContext', '(stu)',
+                [app, windowId(window), session.pid]).catch(error => {
+                if (!unknownMethod(error))
+                    throw error;
+                session.nextDisabled = true;
+                return call(session.owner, 'Start', '(st)', [app, windowId(window)]);
+            });
+            session.token = token;
+            if (this._session !== session) {
+                await call(session.owner, 'Cancel', '(t)', [token]).catch(() => {});
+                return;
+            }
+            if (session.targetChanged)
+                this._reportFocusLoss(session, 0);
+            if (session.released) {
+                this._finish(session);
+            } else {
+                session.levelTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 32, () => {
+                    this._pollNext(session);
+                    if (!session.readingLevels) {
+                        session.readingLevels = true;
+                        call(session.owner, 'Levels', '(t)', [token]).then(([levels]) => {
+                            if (this._session === session && !session.released)
+                                this._overlay.levels(levels);
+                        }).catch(() => {}).finally(() => { session.readingLevels = false; });
+                    }
+                    return GLib.SOURCE_CONTINUE;
+                });
+            }
+        } catch (error) {
+            this._fail(session, 'Couldn’t start recording.', error);
+        }
+    }
+
+    _pollNext(session) {
+        const now = GLib.get_monotonic_time();
+        if (!this._streaming || session.nextDisabled || session.nextRequest || session.released ||
+            session.targetChanged || session.pasteSuppressed || now < session.nextPoll)
+            return;
+        session.nextPoll = now + NEXT_INTERVAL_US;
+        session.nextRequest = call(session.owner, 'Next', '(tt)',
+            [session.token, windowId(global.display.focus_window)], 1000).then(([text, safe]) => {
+            this._enqueue(session, text, safe);
+        }).catch(error => {
+            session.nextDisabled = true;
+            if (!unknownMethod(error) && this._session === session)
+                console.error(error);
+        }).finally(() => { session.nextRequest = null; });
+    }
+
+    _release() {
+        const session = this._session;
+        if (!session || session.released)
+            return;
+        session.released = true;
+        if (session.token !== null)
+            this._finish(session);
+    }
+
+    async _finish(session) {
+        this._stopLevels(session);
+        this._overlay.show(session.window, 'processing');
+        try {
+            await session.nextRequest;
+            if (this._session !== session)
+                return;
+            const [text, safe] = await call(session.owner, 'Finish', '(tt)',
+                [session.token, windowId(global.display.focus_window)]);
+            this._enqueue(session, text, safe);
+            await session.delivery;
+        } catch (error) {
+            this._fail(session, 'Dictation couldn’t finish.', error);
+        } finally {
+            if (this._session === session)
+                this._clear();
+        }
+    }
+
+    _enqueue(session, text, safe) {
+        if (!text || this._session !== session || session.pasteSuppressed)
+            return;
+        session.delivery = session.delivery.then(async () => {
+            if (this._session !== session || session.pasteSuppressed)
+                return;
+            if (!safe || !this._sameTarget(session)) {
+                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                return;
+            }
+            const wait = PASTE_INTERVAL_US - (GLib.get_monotonic_time() - this._lastPasteTime);
+            if (wait > 0)
+                await delay(Math.ceil(wait / 1000));
+            if (!this._sameTarget(session)) {
+                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                return;
+            }
+            await this._insert(session, text);
+        }).catch(error => {
+            console.error(error);
+            this._suppressPaste(session, 'Couldn’t insert the dictation. Recover the text with delphiscribe last.');
+        });
+    }
+
+    async _precedingText(session) {
+        if (session.pid && !session.contextUnavailable) {
+            try {
+                const [text, verified] = await call(session.owner, 'PrecedingText', '(u)', [session.pid], 220);
+                if (verified)
+                    return {text, verified: true};
+            } catch (error) {
+                if (unknownMethod(error))
+                    session.contextUnavailable = true;
+            }
+        }
+        return {text: session.precedingPaste, verified: false};
+    }
+
+    _suppressPaste(session, message) {
+        if (this._session !== session || session.pasteSuppressed)
+            return;
+        session.pasteSuppressed = true;
+        Main.notify('DelphiScribe', message);
+    }
+
+    _sameTarget(session) {
+        return this._session === session && !session.targetChanged && session.window === global.display.focus_window &&
+            !Main.sessionMode.isLocked && !Main.overview.visible && Main.modalCount === 0;
+    }
+
+    _reportFocusLoss(session, window) {
+        if (session.token !== null && !session.destinationUnavailable)
+            call(session.owner, 'CheckDestination', '(tt)', [session.token, window], 220).catch(() => {});
+    }
+
+    async _canInsert(session) {
+        if (!this._sameTarget(session))
+            return false;
+        if (!session.destinationUnavailable) {
+            try {
+                const [safe] = await call(session.owner, 'CheckDestination', '(tt)',
+                    [session.token, windowId(session.window)], 220);
+                if (!safe)
+                    return false;
+            } catch (error) {
+                if (!unknownMethod(error))
+                    return false;
+                session.destinationUnavailable = true;
+            }
+        }
+        return this._sameTarget(session);
+    }
+
+    async _insert(session, rawText) {
+        const preceding = await this._precedingText(session);
+        if (!this._sameTarget(session)) {
+            this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+            return;
+        }
+        const text = fitText(rawText, preceding.text);
+        // A virtual key needs a mapping in the active layout. Keep accents and
+        // non-Latin text on the paste path so uncommon keysyms are preserved.
+        const typeable = text.length <= 2000 && /^[\x20-\x7e]+$/.test(text);
+        const inputFocus = Main.inputMethod.currentFocus;
+        if (!session.terminal && typeable && (preceding.verified || inputFocus?.is_focused())) {
+            if (!await this._canInsert(session)) {
+                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                return;
+            }
+            if ((preceding.verified || inputFocus === Main.inputMethod.currentFocus) && this._typeText(text)) {
+                this._didInsert(session, text);
+                return;
+            }
+        }
+
+        const clipboard = St.Clipboard.get_default();
+        const type = St.ClipboardType.CLIPBOARD;
+        const selection = global.display.get_selection();
+        const selectionType = Meta.SelectionType.SELECTION_CLIPBOARD;
+        const active = this._clipboard?.source.is_active() ? this._clipboard : null;
+        const formats = active ? [] : selection.get_mimetypes(selectionType) ?? [];
+        const generation = this._clipboardGeneration;
+        const plain = formats.every(format => format.split(';', 1)[0] === 'text/plain' || TEXT_FORMATS.has(format));
+
+        // Mutter can restore one MIME via SelectionSourceMemory. A rich clipboard
+        // offer keeps its original owner, including when a terminal needs direct input.
+        if (!plain && formats.length > 1) {
+            if (session.terminal && typeable) {
+                if (!await this._canInsert(session)) {
+                    this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                    return;
+                }
+                if (this._typeText(text)) {
+                    this._didInsert(session, text);
+                    return;
+                }
+            }
+            this._suppressPaste(session, 'This field couldn’t accept dictation while preserving the clipboard. Recover the text with delphiscribe last.');
+            return;
+        }
+
+        let previous = active?.previous ?? null;
+        if (!plain) {
+            try {
+                previous = await snapshotFormat(selection, selectionType, formats[0]);
+            } catch (error) {
+                console.error(error);
+                this._suppressPaste(session, 'Couldn’t preserve the clipboard. Recover the text with delphiscribe last.');
+                return;
+            }
+        } else if (formats.length) {
+            const value = await new Promise(resolve => clipboard.get_text(type, (_clipboard, value) => resolve(value)));
+            if (value === null) {
+                this._suppressPaste(session, 'Couldn’t preserve the clipboard. Recover the text with delphiscribe last.');
+                return;
+            }
+            previous = this._textSource(value);
+        }
+        if (!await this._canInsert(session)) {
+            this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+            return;
+        }
+        if (generation !== this._clipboardGeneration) {
+            this._suppressPaste(session, 'The clipboard changed. Recover the text with delphiscribe last.');
+            return;
+        }
+        const source = this._textSource(text);
+        selection.set_owner(selectionType, source);
+        if (this._clipboard)
+            GLib.Source.remove(this._clipboard.timer);
+        const transaction = {source, previous, timer: 0};
+        transaction.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 600, () => {
+            transaction.timer = 0;
+            this._restoreClipboard();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._clipboard = transaction;
+        const modifiers = session.terminal
+            ? [Clutter.KEY_Control_L, Clutter.KEY_Shift_L]
+            : [Clutter.KEY_Control_L];
+        const keyboard = this._virtualKeyboard();
+        const keys = [...modifiers, Clutter.KEY_v];
+        for (const key of keys)
+            keyboard.notify_keyval(GLib.get_monotonic_time(), key, Clutter.KeyState.PRESSED);
+        for (const key of keys.reverse())
+            keyboard.notify_keyval(GLib.get_monotonic_time(), key, Clutter.KeyState.RELEASED);
+        this._didInsert(session, text);
+    }
+
+    _virtualKeyboard() {
+        const backend = global.stage.get_context().get_backend();
+        this._keyboard ??= backend.get_default_seat().create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        return this._keyboard;
+    }
+
+    _typeText(text) {
+        const inputSource = getInputSourceManager().currentSource;
+        if (inputSource?.type !== INPUT_SOURCE_TYPE_XKB || inputSource.id !== 'us')
+            return false;
+        const modifiers = Clutter.ModifierType;
+        const held = global.get_pointer()[2] & (modifiers.SHIFT_MASK | modifiers.LOCK_MASK | modifiers.CONTROL_MASK |
+            modifiers.MOD1_MASK | modifiers.MOD4_MASK | modifiers.MOD5_MASK | modifiers.SUPER_MASK | modifiers.META_MASK);
+        if (held)
+            return false;
+        const keys = [...text].map(char => Clutter.unicode_to_keysym(char.codePointAt(0)));
+        if (keys.some(key => !key))
+            return false;
+        const keyboard = this._virtualKeyboard();
+        for (const key of keys) {
+            const time = GLib.get_monotonic_time();
+            keyboard.notify_keyval(time, key, Clutter.KeyState.PRESSED);
+            keyboard.notify_keyval(time, key, Clutter.KeyState.RELEASED);
+        }
+        return true;
+    }
+
+    _textSource(text) {
+        return Meta.SelectionSourceMemory.new(TEXT_MIME, new GLib.Bytes(new TextEncoder().encode(text)));
+    }
+
+    _didInsert(session, text) {
+        this._lastPasteTime = GLib.get_monotonic_time();
+        session.precedingPaste = text;
+    }
+
+    _restoreClipboard() {
+        const transaction = this._clipboard;
+        if (!transaction)
+            return;
+        this._clipboard = null;
+        if (transaction.timer)
+            GLib.Source.remove(transaction.timer);
+        if (!transaction.source.is_active())
+            return;
+        const selection = global.display.get_selection();
+        const type = Meta.SelectionType.SELECTION_CLIPBOARD;
+        if (transaction.previous)
+            selection.set_owner(type, transaction.previous);
+        else
+            selection.unset_owner(type, transaction.source);
+    }
+
+    _stopLevels(session) {
+        if (session.levelTimer) {
+            GLib.Source.remove(session.levelTimer);
+            session.levelTimer = 0;
+        }
+    }
+
+    _cancel() {
+        const session = this._session;
+        if (!session)
+            return;
+        this._clear();
+        if (session.token !== null)
+            call(session.owner, 'Cancel', '(t)', [session.token]).catch(() => {});
+    }
+
+    _clear() {
+        this._stopLevels(this._session);
+        this._session.window.disconnect(this._session.closed);
+        this._session = null;
+        this._ungrab(this._escape);
+        this._escape = 0;
+        this._overlay.hide();
+    }
+
+    _fail(session, message, error) {
+        if (this._session !== session)
+            return;
+        this._clear();
+        console.error(error);
+        Main.notify('DelphiScribe', message);
+    }
+}

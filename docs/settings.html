@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f6f0">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#10232d">
+  <meta name="description" content="Set up DelphiScribe, choose a recording mode, teach it words, and recover dictation.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="data:,">
+  <title>Settings manual | DelphiScribe</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #f7f6f0;
+      --surface: #ffffff;
+      --ink: #142d38;
+      --secondary: #465e66;
+      --accent: #006b68;
+      --line: #a3b2b1;
+      --rule: #d4dcda;
+      --highlight: #e5eeea;
+      --mark-tile: #142d38;
+      --mark-stroke: #80decf;
+      --body-font: system-ui, sans-serif;
+      --title-font: Georgia, "Times New Roman", serif;
+      --code-font: ui-monospace, "Cascadia Code", "Liberation Mono", monospace;
+      --page: 72rem;
+      --measure: 65ch;
+      --gutter: clamp(1rem, 3.5vw, 3rem);
+      --section-space: clamp(2.25rem, 5vw, 4rem);
+      --radius: .3125rem;
+      --target: 2.75rem;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #10232d;
+        --surface: #18333e;
+        --ink: #f2f4ee;
+        --secondary: #b2c7cb;
+        --accent: #80decf;
+        --line: #5b777d;
+        --rule: #34515b;
+        --highlight: #203e47;
+      }
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 1rem/1.62 var(--body-font);
+    }
+    :where(h1, h2, p, ol, ul, dl, dd, pre) { margin: 0; }
+    :where(p, dd) { max-inline-size: var(--measure); }
+    :where(a, button) { color: var(--accent); }
+    a { text-underline-offset: .2em; }
+    :where(a, button) { touch-action: manipulation; }
+    :where(a, button, [tabindex]):focus-visible {
+      outline: .125rem solid var(--accent);
+      outline-offset: .2rem;
+    }
+    :focus-visible { scroll-margin-block: 1rem; }
+    .page {
+      max-inline-size: var(--page);
+      margin-inline: auto;
+      padding-inline: var(--gutter);
+    }
+    .skip {
+      position: absolute;
+      z-index: 1;
+      inset: .5rem var(--gutter) auto auto;
+      min-block-size: var(--target);
+      align-content: center;
+      padding-inline: .75rem;
+      background: var(--surface);
+      color: var(--accent);
+    }
+    .skip:not(:focus) { clip-path: inset(50%); }
+    .site-header { border-block-end: 1px solid var(--rule); }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: .625rem;
+      padding-block: .875rem;
+      font-size: 1rem;
+      font-weight: 750;
+      letter-spacing: -.022em;
+    }
+    .brand svg { flex: none; inline-size: 2.5rem; block-size: 2.5rem; }
+    .mark-tile { fill: var(--mark-tile); }
+    .mark-stroke { stroke: var(--mark-stroke); }
+    .intro {
+      padding-block: clamp(2.25rem, 6vw, 4.75rem) clamp(1.75rem, 4vw, 3rem);
+      border-block-end: 1px solid var(--line);
+    }
+    h1, h2 {
+      font-family: var(--title-font);
+      font-weight: 500;
+      letter-spacing: -.038em;
+      line-height: 1.12;
+    }
+    h1 { font-size: clamp(2.5rem, 1.9rem + 3vw, 4.5rem); }
+    h2 { font-size: clamp(1.75rem, 1.55rem + .95vw, 2.5rem); }
+    .intro p {
+      margin-block-start: .75rem;
+      max-inline-size: 55ch;
+      color: var(--secondary);
+      font-size: clamp(1rem, .95rem + .25vw, 1.1875rem);
+    }
+    .manual-layout { padding-block: 1.5rem var(--section-space); }
+    .manual-layout > div { min-inline-size: 0; }
+    .contents { margin-block: 1.25rem 1.75rem; }
+    .contents p {
+      margin-block-end: .4rem;
+      color: var(--secondary);
+      font-size: .875rem;
+      font-weight: 700;
+    }
+    .contents ul {
+      scroll-target-group: auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr));
+      gap: .125rem .5rem;
+      padding: 0;
+      list-style: none;
+    }
+    .contents a {
+      display: flex;
+      align-items: center;
+      min-block-size: var(--target);
+      padding-inline: .625rem;
+      border-inline-start: .125rem solid transparent;
+      border-radius: 0 var(--radius) var(--radius) 0;
+      color: var(--ink);
+      font-size: .9375rem;
+      text-decoration: none;
+    }
+    .contents a:active,
+    .contents a:is(:target-current, .current-topic) {
+      border-inline-start-color: var(--accent);
+      background: var(--highlight);
+      color: var(--accent);
+    }
+    .contents a:is(:target-current, .current-topic) { font-weight: 700; }
+    @media (min-width: 49rem) {
+      .manual-layout {
+        display: grid;
+        grid-template-columns: 11.5rem minmax(0, 1fr);
+        align-items: start;
+        column-gap: clamp(1rem, 4vw, 4rem);
+        padding-block-start: 2.4rem;
+      }
+      .contents {
+        position: sticky;
+        inset-block-start: 1.5rem;
+        grid-column: 1;
+        grid-row: 1 / span 2;
+        margin-block: 0;
+      }
+      .contents ul { display: block; }
+      .starter { grid-column: 2; grid-row: 1; }
+      .chapters { grid-column: 2; grid-row: 2; }
+      .chapters > .topic:first-child { margin-block-start: var(--section-space); }
+    }
+    .topic + .topic,
+    .chapters > .topic:first-child {
+      border-block-start: 1px solid var(--rule);
+      margin-block-start: var(--section-space);
+      padding-block-start: var(--section-space);
+    }
+    .topic-heading { margin-block-end: .75rem; }
+    .topic-heading:target { color: var(--accent); }
+    .topic p + p,
+    .topic p + ol,
+    .topic ol + p { margin-block-start: .875rem; }
+    .topic ol { padding-inline-start: 1.625rem; }
+    .topic li + li { margin-block-start: .5rem; }
+    .starter {
+      position: relative;
+      padding: clamp(.875rem, 2.5vw, 1.625rem) clamp(.875rem, 3.5vw, 2rem);
+      border-inline-start: .2rem solid var(--accent);
+      background: var(--surface);
+    }
+    .starter::after {
+      content: "";
+      position: absolute;
+      inset-inline-end: 1.125rem;
+      inset-block-end: -.625rem;
+      inline-size: 7.5rem;
+      block-size: 1.25rem;
+      background: var(--accent);
+      clip-path: polygon(0 46%, 33% 46%, 41% 31%, 46% 58%, 53% 3%, 60% 69%, 67% 46%, 100% 46%, 100% 54%, 68% 54%, 60% 86%, 53% 24%, 46% 74%, 41% 40%, 34% 54%, 0 54%);
+    }
+    .starter ol { margin-block-start: 1rem; }
+    .starter li::marker { color: var(--accent); font-weight: 750; }
+    .details {
+      margin-block-start: 1.125rem;
+      border-block-start: 1px solid var(--rule);
+    }
+    .details > div {
+      display: grid;
+      gap: .25rem .875rem;
+      border-block-end: 1px solid var(--rule);
+      padding-block: .75rem;
+    }
+    .details dt { font-weight: 700; }
+    .details dd { color: var(--secondary); }
+    @media (min-width: 39rem) {
+      .details > div { grid-template-columns: minmax(8.5rem, 1fr) minmax(0, 2.5fr); }
+    }
+    :where(code, kbd) { font-family: var(--code-font); }
+    :where(p, li, dd) code {
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      background: var(--highlight);
+      padding: .1em .2em;
+      border-radius: var(--radius);
+      font-size: .925em;
+    }
+    kbd {
+      padding: .14em .35em;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      font-size: .875em;
+    }
+    .command {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: .375rem 1rem;
+      padding: .25rem .625rem .25rem 1rem;
+      margin-block: .875rem;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      background: var(--surface);
+    }
+    .command pre {
+      flex: 1 1 17rem;
+      min-inline-size: 0;
+      padding-block: .5rem;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      font-size: .9375rem;
+    }
+    .command button {
+      flex: none;
+      min-block-size: var(--target);
+      border: 1px solid transparent;
+      border-radius: var(--radius);
+      background: transparent;
+      padding-inline: .55rem;
+      font: 700 .875rem/1.2 var(--body-font);
+      cursor: pointer;
+    }
+    .command button:active {
+      background: var(--highlight);
+      border-color: var(--rule);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      a:hover { text-decoration-thickness: .12em; }
+      .contents a:hover {
+        border-inline-start-color: var(--accent);
+        background: var(--highlight);
+        color: var(--accent);
+      }
+      .command button:hover {
+        background: var(--highlight);
+        border-color: var(--rule);
+      }
+    }
+    .command button[hidden] { display: none; }
+    .command-status {
+      flex: 1 0 100%;
+      color: var(--secondary);
+      font-size: .875rem;
+    }
+    .command-status:not(:empty) { padding-block-end: .4rem; }
+    .note {
+      margin-block-start: .875rem;
+      color: var(--secondary);
+      border-inline-start: .125rem solid var(--line);
+      padding-inline-start: .875rem;
+    }
+    .visually-hidden {
+      position: absolute;
+      block-size: 1px;
+      inline-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .page-footer {
+      border-block-start: 1px solid var(--rule);
+      padding-block: 1.25rem;
+      color: var(--secondary);
+    }
+    @media (forced-colors: active) {
+      :where(a, button, [tabindex]):focus-visible { outline-color: Highlight; }
+      .contents a:is(:target-current, .current-topic) { border-inline-start-color: Highlight; }
+      .starter { border-inline-start-color: Highlight; }
+    }
+    @media print {
+      :root {
+        color-scheme: light;
+        --canvas: #f7f6f0;
+        --surface: #ffffff;
+        --ink: #142d38;
+        --secondary: #465e66;
+        --accent: #006b68;
+        --line: #a3b2b1;
+        --rule: #d4dcda;
+        --highlight: #e5eeea;
+      }
+      .contents, .skip, .command button, .command-status, .page-footer { display: none; }
+      .manual-layout { display: block; }
+      .topic-heading, .details dt { break-after: avoid; }
+      .details > div, .command { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#start">Skip to instructions</a>
+  <header class="site-header">
+    <div class="page">
+      <div class="brand">
+        <svg aria-hidden="true" viewBox="0 0 64 64" width="34" height="34">
+          <rect class="mark-tile" x="2" y="2" width="60" height="60" rx="14"/>
+          <path class="mark-stroke" d="M12 45 31 13 50 45H36l-4-8-5 13-4-9-3 4h-8" fill="none" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>
+        <span>DelphiScribe</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <header class="intro">
+      <h1>Settings manual</h1>
+      <p>Set up local dictation, choose when words appear, and recover text if the destination changes.</p>
+    </header>
+    <div class="manual-layout">
+      <section class="topic starter">
+        <h2 class="topic-heading" id="start" tabindex="-1">Start dictating</h2>
+        <p>Open <strong>DelphiScribe</strong> from your applications menu or run <code>delphiscribe settings</code>.</p>
+        <ol>
+          <li>Place your cursor where you want the text to go.</li>
+          <li>Hold <kbd>F8</kbd> and speak. With pause insertion enabled, finished phrases appear as you pause.</li>
+          <li>Release <kbd>F8</kbd> to finish. Press <kbd>Escape</kbd> to cancel the part that remains.</li>
+        </ol>
+        <p class="note">Text already inserted stays in the editor. If focus moves, see <a href="#recovery">Recovery and setup</a>.</p>
+      </section>
+      <nav class="contents" aria-labelledby="contents-title">
+        <p id="contents-title">On this page</p>
+        <ul>
+          <li><a href="#start">Start dictating</a></li>
+          <li><a href="#live">Live English</a></li>
+          <li><a href="#general">General settings</a></li>
+          <li><a href="#appearance">Appearance</a></li>
+          <li><a href="#words">Learned words</a></li>
+          <li><a href="#recovery">Recovery and setup</a></li>
+        </ul>
+      </nav>
+
+      <div class="chapters">
+        <section class="topic">
+          <h2 class="topic-heading" id="live" tabindex="-1">Live English</h2>
+          <p>Use Live English to insert stable words while you keep speaking. On release, DelphiScribe writes the remaining words. Parakeet Unified English adds punctuation, and DelphiScribe applies your learned spellings. This mode skips the cleanup pass.</p>
+          <ol>
+            <li>From the source checkout, run <code>./scripts/install-live-model</code> to download the model. Dictation itself runs locally.</li>
+            <li>In <strong>General settings</strong>, set <strong>Dictation mode</strong> to <strong>Live English</strong>, save, and restart the daemon.</li>
+          </ol>
+          <p>You can also start the daemon in live mode from a terminal.</p>
+          <div class="command">
+            <pre><code id="live-command">delphiscribe serve --live</code></pre>
+            <button type="button" command="--copy" commandfor="live-command" hidden>Copy<span class="visually-hidden"> live mode command</span></button>
+            <div class="command-status" role="status"></div>
+          </div>
+          <p>If you started the daemon in a terminal, press <kbd>Ctrl</kbd>+<kbd>C</kbd> in that terminal before restarting it. To return to standard dictation, choose <strong>Standard</strong> and restart, or use <code>delphiscribe serve --phrase</code>.</p>
+          <p>If a model lives elsewhere, pass its path with <code>--asr-model</code>. From the source checkout, use <code>./scripts/delphiscribe</code> if the command isn’t on your path.</p>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="general" tabindex="-1">General settings</h2>
+          <p>Choose how you record and how your words are written. Save changes with <strong>Save changes</strong> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
+          <dl class="details">
+            <div><dt>Hold-to-talk shortcut</dt><dd>Pick the key you hold while speaking. Restart the daemon after changing it.</dd></div>
+            <div><dt>Microphone</dt><dd>Use the system default or pick a specific input. Choose <strong>Refresh</strong> after reconnecting a microphone.</dd></div>
+            <div><dt>Dictation mode</dt><dd>Standard uses pause or release insertion. Live English adds stable words as you speak. Save and restart after changing mode.</dd></div>
+            <div><dt>Insert text at natural pauses</dt><dd>In standard mode, add finished phrases as you pause. Turn this off to insert the dictation on release.</dd></div>
+            <div><dt>Output style</dt><dd>Standard mode offers Clean for everyday writing, Email for a message layout, and Literal for words with learned spellings. Automatic uses the destination to pick a style.</dd></div>
+            <div><dt>Cleanup context</dt><dd>In supported editors, local cleanup can use the last word, nearby text, or up to 3,200 characters around the cursor. Choose Off to skip this context.</dd></div>
+            <div><dt>Chime volume</dt><dd>Turn the start and stop chimes on or off, adjust their volume, or choose <strong>Preview</strong> to hear both.</dd></div>
+          </dl>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="appearance" tabindex="-1">Appearance</h2>
+          <p>Choose <strong>System</strong> to follow the desktop’s color preference, or set <strong>Light</strong> or <strong>Dark</strong> for the settings window.</p>
+          <dl class="details">
+            <div><dt>Recording color</dt><dd>Choose Ice, Mint, Amber, Orchid, or Rainbow. The colored rim marks the receiving window. The trace follows your voice.</dd></div>
+            <div><dt>Particles</dt><dd>Add particles while speaking. When desktop animations are disabled, DelphiScribe uses a steady rim.</dd></div>
+          </dl>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="words" tabindex="-1">Learned words</h2>
+          <p>Press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> in GNOME to open Learned words, or run <code>delphiscribe settings --words</code>.</p>
+          <ol>
+            <li>Enter the <strong>Preferred spelling</strong>, such as <code>DelphiScribe</code>.</li>
+            <li>If it’s often transcribed another way, add that form under <strong>Heard as</strong>, such as <code>delphi scribe</code>.</li>
+            <li>Choose <strong>Add word</strong>, then save. Use <strong>Edit</strong> or <strong>Remove</strong> to maintain the list.</li>
+          </ol>
+          <p>Enable suggestions to review words from cleaned dictation on this device before adding them to the list.</p>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="recovery" tabindex="-1">Recovery and setup</h2>
+          <p>If a window changes or insertion fails, retrieve the latest transcript. Add <code>--raw</code> for the model’s original wording.</p>
+          <div class="command">
+            <pre><code id="recover-command">delphiscribe last</code></pre>
+            <button type="button" command="--copy" commandfor="recover-command" hidden>Copy<span class="visually-hidden"> recovery command</span></button>
+            <div class="command-status" role="status"></div>
+          </div>
+          <p>To keep a local copy of the latest text across restarts, start the daemon with <code>--save-last</code>. Remove that saved copy with <code>delphiscribe last --clear-saved</code>. Recovery saves text only.</p>
+          <dl class="details">
+            <div><dt>No text appears</dt><dd>Check that the original window still has focus and the GNOME extension is active. If you just installed or updated the extension, sign out and back in. Run <code>delphiscribe doctor</code> to check the desktop, daemon, audio server and microphone.</dd></div>
+            <div><dt>No microphone</dt><dd>Reconnect the selected device and refresh the inputs in Settings. On PipeWire, check that its PulseAudio compatibility service is running.</dd></div>
+            <div><dt>Desktop support</dt><dd>GNOME on Wayland supports global shortcuts, insertion and the window indicator. On other Linux sessions, use the diagnostic to see which capabilities are available.</dd></div>
+          </dl>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="page-footer">
+    <div class="page">DelphiScribe processes audio and text on this device.</div>
+  </footer>
+
+  <script>
+    const timers = new WeakMap();
+
+    async function copy(button, target) {
+      const status = button.nextElementSibling;
+      const text = target.textContent.trim();
+      clearTimeout(timers.get(status));
+      try {
+        await navigator.clipboard.writeText(text);
+        status.textContent = "Command copied.";
+      } catch {
+        const selection = window.getSelection();
+        if (selection) {
+          const range = document.createRange();
+          range.selectNodeContents(target);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          status.textContent = "Command selected. Press Ctrl+C or use your browser’s Copy action.";
+        } else {
+          status.textContent = "Select the command to copy it.";
+        }
+      }
+      timers.set(status, setTimeout(() => { status.textContent = ""; }, 4500));
+    }
+
+    if ("CommandEvent" in window) {
+      document.addEventListener("command", event => {
+        if (event.command === "--copy") copy(event.source, event.target);
+      }, true);
+    } else {
+      document.addEventListener("click", event => {
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button || event.defaultPrevented) return;
+        const target = document.getElementById(button.getAttribute("commandfor"));
+        if (target) copy(button, target);
+      });
+    }
+
+    document.querySelectorAll('button[command="--copy"]').forEach(button => {
+      button.hidden = false;
+    });
+
+    const contentsLinks = [...document.querySelectorAll(".contents a")];
+    const nativeContentsTracking = CSS.supports("scroll-target-group: auto") && CSS.supports("selector(:target-current)");
+
+    function markTopic(active) {
+      contentsLinks.forEach(link => {
+        if (link === active) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+        link.classList.toggle("current-topic", !nativeContentsTracking && link === active);
+      });
+    }
+
+    if (nativeContentsTracking) {
+      const syncTopic = () => markTopic(document.querySelector(".contents a:target-current"));
+      window.addEventListener("scrollend", syncTopic);
+      window.addEventListener("hashchange", syncTopic);
+      window.addEventListener("resize", syncTopic);
+      requestAnimationFrame(syncTopic);
+    } else {
+      const topics = contentsLinks.map(link => document.getElementById(link.hash.slice(1)).closest("section"));
+      const observeTopics = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) markTopic(contentsLinks[topics.indexOf(entry.target)]);
+        }
+      }, { rootMargin: "-15% 0px -65% 0px" });
+      topics.forEach(topic => observeTopics.observe(topic));
+      markTopic(contentsLinks.find(link => link.hash === location.hash));
+    }
+  </script>
+</body>
+</html>

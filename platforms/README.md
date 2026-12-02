@@ -15,9 +15,17 @@ and its notices.
 ## Build on the target system
 
 The [Desktop package candidates workflow](../.github/workflows/desktop-packages.yml)
-builds macOS Apple silicon, macOS Intel, and Windows x64 archives. It has a manual
-trigger and stores build artifacts. Each job verifies the engine after moving it
+builds macOS Apple silicon and Intel, Windows x64, Linux Debian, RPM and
+AppImage packages, and a source archive. It has a manual trigger and stores build
+artifacts. Each job verifies the engine after moving it
 into the package, including a streaming run on a pinned public speech sample.
+
+### Linux and source
+
+See the [Linux package guide](linux/README.md) for first run and the stages shared
+by Debian, RPM and AppImage. The workflow runs packaging and extraction checks on
+Ubuntu 24.04. The source job archives the same Git commit and verifies its file
+list against the tracked tree.
 
 ### macOS
 

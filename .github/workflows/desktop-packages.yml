@@ -110,3 +110,79 @@ jobs:
             target/packages/*.zip
             target/packages/*.sha256
           if-no-files-found: error
+
+  linux:
+    name: Linux x86-64 packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libclang-dev libegl1 libxkbcommon0 rpm rpm2cpio squashfs-tools desktop-file-utils cpio
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build and package
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          scripts/bootstrap
+          platforms/linux/stage.sh target/release/delphiscribe .runtime target/linux-stage
+          platforms/linux/package-deb.sh target/linux-stage "$version" target/packages
+          platforms/linux/package-rpm.sh target/linux-stage "$version" target/packages
+          platforms/linux/package-appimage.sh target/linux-stage "$version" target/packages
+          cd target/packages
+          for file in *.deb *.rpm *.AppImage; do sha256sum "$file" > "$file.sha256"; done
+      - name: Verify Linux packages
+        run: |
+          out="$PWD/target/packages"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          dpkg-deb --info "$out/delphiscribe_${version}_amd64.deb"
+          dpkg-deb -x "$out/delphiscribe_${version}_amd64.deb" target/check-deb
+          rpm -qip "$out/delphiscribe-${version}-1.x86_64.rpm"
+          mkdir -p target/check-rpm
+          (cd target/check-rpm && rpm2cpio "$out/delphiscribe-${version}-1.x86_64.rpm" | cpio -id --quiet)
+          for extracted in target/check-deb target/check-rpm; do
+            desktop-file-validate "$extracted/usr/share/applications/org.delphiscribe.DelphiScribe.desktop"
+            "$extracted/usr/bin/delphiscribe" --version | grep -Fx "delphiscribe $version"
+          done
+          APPIMAGE_EXTRACT_AND_RUN=1 "$out/DelphiScribe-${version}-x86_64.AppImage" --version | grep -Fx "delphiscribe $version"
+          (cd "$out" && sha256sum -c -- *.sha256)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: DelphiScribe-linux-x86_64
+          path: |
+            target/packages/*.deb
+            target/packages/*.rpm
+            target/packages/*.AppImage
+            target/packages/*.sha256
+          if-no-files-found: error
+
+  source:
+    name: Source archive
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Archive this revision
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          prefix="DelphiScribe-$version/"
+          name="DelphiScribe-$version-source.tar.gz"
+          mkdir -p target/packages
+          git archive --format=tar.gz --prefix="$prefix" -o "target/packages/$name" "$GITHUB_SHA"
+          git ls-tree -r --name-only "$GITHUB_SHA" | sort > target/source-expected.txt
+          tar -tzf "target/packages/$name" | sed -e "s|^$prefix||" -e '/\/$/d' -e '/^$/d' | sort > target/source-actual.txt
+          diff -u target/source-expected.txt target/source-actual.txt
+          (cd target/packages && sha256sum "$name" > "$name.sha256" && sha256sum -c -- "$name.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: DelphiScribe-source
+          path: |
+            target/packages/*-source.tar.gz
+            target/packages/*-source.tar.gz.sha256
+          if-no-files-found: error

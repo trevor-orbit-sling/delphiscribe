@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+host="${DELPHISCRIBE_BROWSER_HOST:-$root/scripts/browser-host}"
 extension_id="${1:-}"
 browser="${2:-google-chrome}"
 if ! [[ $extension_id =~ ^[a-p]{32}$ ]]; then
@@ -12,7 +13,7 @@ directory="${3:-${XDG_CONFIG_HOME:-$HOME/.config}/$browser}/NativeMessagingHosts
 mkdir -p "$directory"
 manifest="$(mktemp "$directory/.delphiscribe.XXXXXXXX")"
 trap 'rm -f -- "$manifest"' EXIT
-jq -n --arg path "$root/scripts/browser-host" \
+jq -n --arg path "$host" \
     --arg origin "chrome-extension://$extension_id/" \
     '{name:"com.delphiscribe.context",description:"DelphiScribe local site category",path:$path,type:"stdio",allowed_origins:[$origin]}' \
     > "$manifest"

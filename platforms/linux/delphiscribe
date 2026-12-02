@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+position="$(readlink -f -- "${BASH_SOURCE[0]}")"
+prefix="$(cd -- "$(dirname -- "$position")/.." && pwd)"
+resources="$prefix/share/delphiscribe"
+export DELPHISCRIBE_RUNTIME="${DELPHISCRIBE_RUNTIME:-$prefix/lib/delphiscribe/runtime}"
+export LD_LIBRARY_PATH="$DELPHISCRIBE_RUNTIME/transcribe${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+case "${1:-}" in
+    install-live-model)
+        shift
+        exec "$resources/install-live-model" "$@"
+        ;;
+    install-extension)
+        shift
+        exec gnome-extensions install --force "$resources/delphiscribe@delphiscribe.local.shell-extension.zip" "$@"
+        ;;
+    install-browser-host)
+        shift
+        if [[ -n "${APPIMAGE:-}" ]]; then
+            echo 'Use the .deb or .rpm package to register the browser companion.' >&2
+            exit 1
+        fi
+        DELPHISCRIBE_BROWSER_HOST="$prefix/lib/delphiscribe/browser-host" \
+            exec "$resources/install-browser-host" "$@"
+        ;;
+esac
+exec "$prefix/lib/delphiscribe/delphiscribe" "$@"

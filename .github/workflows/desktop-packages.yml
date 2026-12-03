@@ -12,19 +12,9 @@ env:
 
 jobs:
   macos:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    name: macOS arm64
+    runs-on: macos-15
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-            target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            arch: x64
-            target: x86_64-apple-darwin
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native-engine
@@ -38,13 +28,13 @@ jobs:
           python-version: '3.12'
       - name: Build the local speech engine
         run: |
-          python3 platforms/fetch-runtime.py "macos-${{ matrix.arch }}" "$TRANSCRIBE_DIR"
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "${{ matrix.target }}"
-          cargo +"$RUST_TOOLCHAIN" build --locked --release --target "${{ matrix.target }}" --manifest-path platforms/engine/Cargo.toml
+          python3 platforms/fetch-runtime.py macos-arm64 "$TRANSCRIBE_DIR"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          cargo +"$RUST_TOOLCHAIN" build --locked --release --target aarch64-apple-darwin --manifest-path platforms/engine/Cargo.toml
       - name: Package the native macOS app
         run: |
           bash platforms/macos/package.sh \
-            "$CARGO_TARGET_DIR/${{ matrix.target }}/release/delphiscribe-engine" \
+            "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/delphiscribe-engine" \
             "$TRANSCRIBE_DIR" "$GITHUB_WORKSPACE/target/packages"
       - name: Verify the relocated engine
         run: |
@@ -54,7 +44,7 @@ jobs:
           codesign --verify --deep --strict "${app%/Contents}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: DelphiScribe-macos-${{ matrix.arch }}
+          name: DelphiScribe-macos-arm64
           path: |
             target/packages/*.zip
             target/packages/*.sha256

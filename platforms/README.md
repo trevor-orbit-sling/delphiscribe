@@ -15,7 +15,7 @@ and its notices.
 ## Build on the target system
 
 The [Desktop package candidates workflow](../.github/workflows/desktop-packages.yml)
-builds macOS Apple silicon and Intel, Windows x64, Linux Debian, RPM and
+builds macOS Apple silicon, Windows x64, Linux Debian, RPM and
 AppImage packages, and a source archive. It has a manual trigger and stores build
 artifacts. Each job verifies the engine after moving it
 into the package, including a streaming run on a pinned public speech sample.
@@ -29,9 +29,9 @@ list against the tracked tree.
 
 ### macOS
 
-Use Python 3.12+, Rust, and the Xcode command-line tools. Choose `macos-arm64` for
-Apple silicon or `macos-x64` for Intel. From the repository root, run the commands
-below on the matching Mac.
+Use Python 3.12+, Rust, and the Xcode command-line tools. Intel Macs can build
+from source using the `macos-x64` runtime. The commands below use the Apple
+silicon runtime. Run them from the repository root on the matching Mac.
 
 ```sh
 python3 platforms/fetch-runtime.py macos-arm64 target/native-runtime

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DelphiScribe Context",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Chooses a local dictation style for supported sites.",
   "background": {"service_worker": "worker.js", "type": "module"},
   "permissions": ["nativeMessaging", "storage", "alarms"],

@@ -5,8 +5,10 @@ use transcribe_cpp::{
 use crate::vocabulary::Vocabulary;
 
 // Parakeet's trained (70, 2, 4) window at 80 ms per encoder frame.
-const CHUNK_MS: i32 = 160;
-const RIGHT_MS: i32 = 320;
+// Re-encode less often on Intel Macs, where this model runs on the CPU.
+const INTEL_MAC: bool = cfg!(all(target_os = "macos", target_arch = "x86_64"));
+const CHUNK_MS: i32 = if INTEL_MAC { 560 } else { 160 };
+const RIGHT_MS: i32 = if INTEL_MAC { 560 } else { 320 };
 const LEFT_MS: i32 = 5600;
 pub const WARM_SAMPLES: usize = ((CHUNK_MS + RIGHT_MS) * 16) as usize;
 

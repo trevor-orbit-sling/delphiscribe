@@ -43,6 +43,43 @@ pub enum CleanupContext {
     WholeField,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationLanguage {
+    #[default]
+    English,
+    Spanish,
+    French,
+    TaiwanMandarin,
+}
+
+impl DictationLanguage {
+    pub const ALL: [Self; 4] = [
+        Self::English,
+        Self::Spanish,
+        Self::French,
+        Self::TaiwanMandarin,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Spanish => "Spanish",
+            Self::French => "French",
+            Self::TaiwanMandarin => "Mandarin (Traditional)",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Spanish => "es",
+            Self::French => "fr",
+            Self::TaiwanMandarin => "zh",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CustomWord {
     pub word: String,
@@ -54,6 +91,8 @@ pub struct CustomWord {
 #[serde(default)]
 pub struct Settings {
     pub hotkey: String,
+    pub toggle_hotkey: Option<String>,
+    pub language: DictationLanguage,
     pub device: Option<String>,
     pub profile: Option<Profile>,
     pub cleanup_context: CleanupContext,
@@ -64,6 +103,7 @@ pub struct Settings {
     pub theme: Theme,
     pub overlay_color: OverlayColor,
     pub overlay_particles: bool,
+    pub live_feedback: bool,
     pub suggest_words: bool,
     pub custom_words: Vec<CustomWord>,
 }
@@ -72,6 +112,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: "F8".into(),
+            toggle_hotkey: None,
+            language: DictationLanguage::English,
             device: None,
             profile: None,
             cleanup_context: CleanupContext::Off,
@@ -82,6 +124,7 @@ impl Default for Settings {
             theme: Theme::System,
             overlay_color: OverlayColor::Ice,
             overlay_particles: false,
+            live_feedback: true,
             suggest_words: false,
             custom_words: Vec::new(),
         }
@@ -107,7 +150,21 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.live_english || self.language == DictationLanguage::English,
+            "Choose Standard dictation for Spanish, French, or Mandarin."
+        );
         ensure!(valid_value(&self.hotkey, 100), "Choose a valid shortcut.");
+        if let Some(toggle) = &self.toggle_hotkey {
+            ensure!(
+                valid_value(toggle, 100),
+                "Choose a valid start/stop shortcut."
+            );
+            ensure!(
+                !self.hotkey.eq_ignore_ascii_case(toggle),
+                "Choose different keys for hold-to-talk and start/stop."
+            );
+        }
         if let Some(device) = &self.device {
             ensure!(valid_value(device, 512), "Choose a valid microphone.");
         }

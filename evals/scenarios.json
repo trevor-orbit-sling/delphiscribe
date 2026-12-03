@@ -1,0 +1,54 @@
+[
+  {
+    "id": "english-message",
+    "language": "english",
+    "voice": "en",
+    "reference": "Please send the final report before Friday.",
+    "max_error": 0.25,
+    "must_include": ["Friday"]
+  },
+  {
+    "id": "order-and-deadline",
+    "language": "english",
+    "voice": "en-us",
+    "spoken": "Please email support about order number forty-two before Thursday.",
+    "reference": "Please email support about order number 42 before Thursday.",
+    "max_error": 0.2,
+    "must_include": ["order number 42 before", "Thursday"]
+  },
+  {
+    "id": "workplace-acronyms",
+    "language": "english",
+    "voice": "en-us",
+    "spoken": "Check the S K U and send the P D F to Alex.",
+    "reference": "Check the SKU and send the PDF to Alex.",
+    "max_error": 0.22,
+    "must_include": ["the SKU", "the PDF to Alex"]
+  },
+  {
+    "id": "spanish-dictation",
+    "language": "spanish",
+    "voice": "es",
+    "reference": "Hola, esta es una prueba de dictado en español.",
+    "max_error": 0.25,
+    "must_include": ["español"]
+  },
+  {
+    "id": "french-dictation",
+    "language": "french",
+    "voice": "fr-fr",
+    "reference": "Bonjour, ceci est un essai de dictée en français.",
+    "max_error": 0.25,
+    "must_include": ["français"]
+  },
+  {
+    "id": "taiwan-traditional",
+    "language": "taiwan-mandarin",
+    "voice": "cmn",
+    "reference": "這是臺灣的語音辨識測試，我們現在用繁體中文輸入。",
+    "metric": "cer",
+    "max_error": 0.3,
+    "must_include": ["繁體中文"],
+    "must_not_include": ["语音", "识别", "繁体", "输入"]
+  }
+]

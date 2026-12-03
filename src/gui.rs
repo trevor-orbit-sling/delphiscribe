@@ -23,17 +23,27 @@ use tokio::{
 use crate::{
     learned,
     profile::Profile,
-    settings::{CleanupContext, CustomWord, MAX_CUSTOM_WORD_LENGTH, OverlayColor, Settings, Theme},
+    settings::{
+        CleanupContext, CustomWord, DictationLanguage, MAX_CUSTOM_WORD_LENGTH, OverlayColor,
+        Settings, Theme,
+    },
     sounds::Sounds,
 };
+
+mod model_page;
+mod shortcut;
+use model_page::ModelPage;
+use shortcut::{Capture, Target as ShortcutTarget};
 
 const APP_ID: &str = "org.delphiscribe.DelphiScribe";
 const APP_ICON: &[u8] = include_bytes!("../assets/brand/delphiscribe.png");
 const SETTINGS_MANUAL: &[u8] = include_bytes!("../docs/settings.html");
 const INSET: i8 = 24;
-const ROW_HEIGHT: f32 = 30.0;
-const LABEL_WIDTH: f32 = 144.0;
-const SELECT_WIDTH: f32 = 165.0;
+const ROW_HEIGHT: f32 = 34.0;
+const RAIL_WIDTH: f32 = 180.0;
+const COMPACT_WIDTH: f32 = 690.0;
+const CONTROL_WIDTH: f32 = 224.0;
+const WORD_ROW_HEIGHT: f32 = 28.0;
 const SYSTEM_SCHEME: [&str; 2] = ["org.gnome.desktop.interface", "color-scheme"];
 const SHORTCUTS: &[&str] = &[
     "F1",
@@ -58,7 +68,7 @@ pub fn run(words: bool) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_icon(Arc::clone(&icon))
-            .with_inner_size([700.0, 660.0])
+            .with_inner_size([818.0, 694.0])
             .with_min_inner_size([450.0, 425.0]),
         ..Default::default()
     };
@@ -76,14 +86,25 @@ enum Page {
     General,
     Appearance,
     Words,
+    Models,
 }
 
 impl Page {
+    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Words, Self::Models];
+
     fn label(self) -> &'static str {
         match self {
             Self::General => "General settings",
             Self::Appearance => "Appearance",
             Self::Words => "Learned words",
+            Self::Models => "Models",
+        }
+    }
+
+    fn tab(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            _ => self.label(),
         }
     }
 }
@@ -91,14 +112,13 @@ impl Page {
 #[derive(Default)]
 struct WordForm {
     word: String,
-    heard_as: String,
     editing: Option<String>,
     error: Option<String>,
 }
 
 impl WordForm {
     fn has_text(&self) -> bool {
-        !self.word.trim().is_empty() || !self.heard_as.trim().is_empty()
+        !self.word.trim().is_empty()
     }
 }
 
@@ -210,6 +230,8 @@ struct Preferences {
     saved: Settings,
     draft: Settings,
     microphones: Microphones,
+    models: ModelPage,
+    shortcut_capture: Option<Capture>,
     sounds: Sounds,
     indicator_swatches: [TextureHandle; INDICATOR_STYLES.len()],
     word_form: WordForm,
@@ -251,6 +273,8 @@ impl Preferences {
             draft: saved.clone(),
             saved,
             microphones,
+            models: ModelPage::default(),
+            shortcut_capture: None,
             sounds: Sounds::default(),
             indicator_swatches: INDICATOR_STYLES.map(|style| style.swatch(ctx)),
             word_form: WordForm::default(),
@@ -307,6 +331,8 @@ impl Preferences {
         let notice = match result {
             Ok(()) => {
                 let needs_restart = self.draft.hotkey != self.saved.hotkey
+                    || self.draft.toggle_hotkey != self.saved.toggle_hotkey
+                    || self.draft.language != self.saved.language
                     || self.draft.live_english != self.saved.live_english;
                 self.saved = self.draft.clone();
                 let accepted = std::mem::take(&mut self.accepted);
@@ -336,27 +362,38 @@ impl Preferences {
     }
 
     fn add_word(&mut self) -> bool {
-        let heard_as = self.word_form.heard_as.trim();
-        let entry = CustomWord {
-            word: self.word_form.word.trim().into(),
-            heard_as: (!heard_as.is_empty()).then(|| heard_as.into()),
-        };
-        self.change_words(entry, self.word_form.editing.clone().as_deref())
+        let word = self.word_form.word.trim().to_owned();
+        self.change_words(word, self.word_form.editing.clone().as_deref())
     }
 
-    fn change_words(&mut self, entry: CustomWord, editing: Option<&str>) -> bool {
+    fn change_words(&mut self, word: String, editing: Option<&str>) -> bool {
         let mut proposed = self.draft.clone();
+        let spelling = word.to_lowercase();
+        if proposed.custom_words.iter().any(|entry| {
+            entry
+                .heard_as
+                .as_ref()
+                .is_some_and(|alias| alias.to_lowercase() == spelling)
+        }) {
+            self.word_form.error = Some(format!("“{word}” conflicts with a saved spelling."));
+            self.focus_word = true;
+            return false;
+        }
         if let Some(existing) = proposed
             .custom_words
             .iter_mut()
             .find(|current| Some(current.word.as_str()) == editing)
         {
-            *existing = entry;
+            existing.word = word;
         } else {
-            proposed.custom_words.push(entry);
+            proposed.custom_words.push(CustomWord {
+                word,
+                heard_as: None,
+            });
         }
         if let Err(error) = proposed.validate() {
             self.word_form.error = Some(error.to_string());
+            self.focus_word = true;
             return false;
         }
         self.draft = proposed;
@@ -365,51 +402,173 @@ impl Preferences {
         true
     }
 
-    fn header(&mut self, ctx: &GuiContext) {
+    fn navigation(&mut self, ctx: &GuiContext, compact: bool) {
         let palette = Palette::for_theme(ctx.theme());
-        egui::TopBottomPanel::top("settings header")
-            .frame(
-                Frame::new()
-                    .fill(palette.chrome)
-                    .inner_margin(Margin::symmetric(INSET, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.image((self.mark.id(), Vec2::splat(34.0)));
-                    ui.label(RichText::new("DelphiScribe").size(23.0).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let opening = self.manual_open.is_some();
-                        let label = if opening {
-                            "Opening manual…"
-                        } else {
-                            "Settings manual"
-                        };
-                        if ui
-                            .add_enabled(!opening, Button::new(label))
-                            .on_hover_text("Open the offline settings manual in your browser")
-                            .clicked()
-                        {
-                            self.launch_manual(ctx);
-                        }
+        let frame = Frame::new().fill(palette.chrome);
+        if compact {
+            egui::TopBottomPanel::top("settings header")
+                .frame(frame.inner_margin(Margin::symmetric(INSET, 7)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for page in Page::ALL {
+                                self.navigation_item(ui, page, false);
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.manual_button(ui)
+                        });
                     });
                 });
-                if let Some(error) = &self.manual_error {
-                    ui.label(RichText::new(error).small().color(palette.error));
-                }
-                ui.add_space(7.0);
-                ui.horizontal(|ui| {
-                    for page in [Page::General, Page::Appearance, Page::Words] {
-                        let selected = self.page == page;
-                        let button = Button::new(selection_label(page.label(), selected));
-                        if select_button(ui, button, page.label(), selected).clicked() {
-                            self.page = page;
-                            if page == Page::Words {
-                                self.suggestions = learned::suggestions();
-                            }
-                        }
+        } else {
+            egui::SidePanel::left("settings navigation")
+                .exact_width(RAIL_WIDTH)
+                .resizable(false)
+                .frame(frame.inner_margin(Margin::symmetric(12, 22)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.image((self.mark.id(), Vec2::splat(30.0)));
+                        ui.label(RichText::new("DelphiScribe").size(16.0).strong());
+                    });
+                    ui.add_space(26.0);
+                    for page in Page::ALL {
+                        self.navigation_item(ui, page, true);
                     }
+                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                        self.manual_button(ui);
+                    });
                 });
-            });
+        }
+    }
+
+    fn navigation_item(&mut self, ui: &mut Ui, page: Page, wide: bool) {
+        let palette = Palette::for_theme(ui.ctx().theme());
+        let selected = self.page == page;
+        let label = page.tab();
+        let display = if !wide && page == Page::Words {
+            "Words"
+        } else {
+            label
+        };
+        let title = selection_label(display, selected).color(if selected {
+            palette.accent
+        } else {
+            palette.text
+        });
+        let item = ui
+            .scope(|ui| {
+                ui.spacing_mut().button_padding = vec2(if wide { 12.0 } else { 7.0 }, 4.0);
+                ui.visuals_mut().selection.stroke = Stroke::NONE;
+                let button = if wide {
+                    Button::selectable(
+                        selected,
+                        (
+                            egui::Atom::custom(egui::Id::new("nav glyph"), Vec2::splat(16.0)),
+                            title,
+                            egui::Atom::grow(),
+                        ),
+                    )
+                    .min_size(vec2(ui.available_width(), ROW_HEIGHT))
+                } else {
+                    Button::selectable(selected, title)
+                };
+                select_button(ui, button, label, selected)
+            })
+            .inner;
+        if wide {
+            let origin = egui::pos2(item.rect.left() + 12.0, item.rect.center().y - 7.0);
+            let color = if selected {
+                palette.accent
+            } else {
+                palette.quiet
+            };
+            let pen = Stroke::new(1.4, color);
+            let paint = ui.painter();
+            match page {
+                Page::General => {
+                    for (y, x) in [(3.0, 5.0), (11.0, 10.0)] {
+                        paint.line_segment([origin + vec2(0.0, y), origin + vec2(15.0, y)], pen);
+                        paint.circle_filled(origin + vec2(x, y), 2.5, color);
+                    }
+                }
+                Page::Appearance => {
+                    paint.circle_stroke(origin + vec2(7.5, 7.0), 6.5, pen);
+                    paint.line_segment([origin + vec2(7.5, 0.5), origin + vec2(7.5, 13.5)], pen);
+                    for x in [9.0_f32, 11.0, 13.0] {
+                        let dy = (42.25 - (x - 7.5).powi(2)).sqrt();
+                        paint.line_segment(
+                            [origin + vec2(x, 7.0 - dy), origin + vec2(x, 7.0 + dy)],
+                            pen,
+                        );
+                    }
+                }
+                Page::Words => {
+                    paint.rect_stroke(
+                        Rect::from_min_size(origin + vec2(1.0, 0.0), vec2(13.0, 14.0)),
+                        2,
+                        pen,
+                        egui::StrokeKind::Inside,
+                    );
+                    paint.line_segment([origin + vec2(4.0, 0.5), origin + vec2(4.0, 13.5)], pen);
+                    paint.line_segment([origin + vec2(7.0, 4.5), origin + vec2(11.0, 4.5)], pen);
+                }
+                Page::Models => {
+                    for y in [2.0, 8.0] {
+                        paint.rect_stroke(
+                            Rect::from_min_size(origin + vec2(1.0, y), vec2(13.0, 5.0)),
+                            1.5,
+                            pen,
+                            egui::StrokeKind::Inside,
+                        );
+                        paint.circle_filled(origin + vec2(4.0, y + 2.5), 0.8, color);
+                    }
+                }
+            }
+        }
+        if selected {
+            let rect = item.rect;
+            let points = if wide {
+                [
+                    rect.left_top() + vec2(1.0, 8.0),
+                    rect.left_bottom() + vec2(1.0, -8.0),
+                ]
+            } else {
+                [
+                    rect.left_bottom() + vec2(9.0, -2.0),
+                    rect.right_bottom() + vec2(-9.0, -2.0),
+                ]
+            };
+            ui.painter()
+                .line_segment(points, Stroke::new(2.0, palette.accent));
+        }
+        if item.has_focus() {
+            ui.painter().rect_stroke(
+                item.rect.shrink(1.0),
+                CornerRadius::same(7),
+                Stroke::new(1.0, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if item.clicked() {
+            self.page = page;
+            if page == Page::Words {
+                self.suggestions = learned::suggestions();
+            }
+        }
+    }
+
+    fn manual_button(&mut self, ui: &mut Ui) {
+        let opening = self.manual_open.is_some();
+        let label = if opening { "Opening…" } else { "Manual ↗" };
+        if ui
+            .add_enabled(!opening, Button::new(label).frame_when_inactive(false))
+            .on_hover_text("Open the settings manual in your browser")
+            .clicked()
+        {
+            self.launch_manual(ui.ctx());
+        }
     }
 
     fn footer(&mut self, ctx: &GuiContext) {
@@ -421,54 +580,53 @@ impl Preferences {
                     .inner_margin(Margin::symmetric(INSET, 12)),
             )
             .show(ctx, |ui| {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.max_rect().top() - 12.0,
+                    Stroke::new(1.0, palette.separator),
+                );
                 let pending = self.draft != self.saved
                     || (self.page == Page::Words && self.word_form.has_text());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = Button::new(
-                        RichText::new("Save changes")
-                            .strong()
-                            .color(palette.accent_text),
-                    )
-                    .fill(palette.accent)
-                    .min_size(vec2(124.0, ROW_HEIGHT));
-                    if ui.add_enabled(pending, button).clicked() {
+                    let text = RichText::new("Save changes").strong();
+                    let button = if pending {
+                        Button::new(text.color(palette.accent_text)).fill(palette.accent)
+                    } else {
+                        Button::new(text)
+                    }
+                    .min_size(vec2(120.0, ROW_HEIGHT));
+                    if ui
+                        .add_enabled(pending, button)
+                        .on_hover_text("Ctrl+Enter")
+                        .clicked()
+                    {
                         self.save();
                     }
-                    match (&self.notice, pending) {
-                        (Some(notice), _) if notice.error => {
-                            ui.label(
-                                RichText::new(&notice.text)
-                                    .color(ui.visuals().error_fg_color)
-                                    .small(),
-                            );
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some(notice) = &self.notice
+                            && notice.error
+                        {
+                            ui.label(RichText::new(&notice.text).small().color(palette.error));
+                        } else if let Some(error) = &self.manual_error {
+                            ui.label(RichText::new(error).small().color(palette.error));
+                        } else if pending {
+                            help(ui, "Unsaved changes");
+                        } else if let Some(notice) = &self.notice {
+                            help(ui, &notice.text);
                         }
-                        (_, true) => {
-                            help(ui, "Unsaved changes · Ctrl+Enter to save");
-                        }
-                        (Some(notice), false) => help(ui, &notice.text),
-                        (None, false) => {}
-                    }
+                    });
                 });
             });
     }
 
     fn general(&mut self, ui: &mut Ui) {
         section(ui, "Recording");
-        ui.horizontal(|ui| {
-            let label = field_label(ui, "Hold-to-talk shortcut");
-            let key = &mut self.draft.hotkey;
-            let response = ComboBox::from_id_salt("shortcut")
-                .width(SELECT_WIDTH)
-                .selected_text(shortcut_label(key))
-                .show_ui(ui, |ui| {
-                    for shortcut in SHORTCUTS {
-                        select_option(ui, key, (*shortcut).to_owned(), shortcut_label(shortcut));
-                    }
-                })
-                .response;
-            response.labelled_by(label.id);
-        });
-        if self.draft.hotkey != self.saved.hotkey {
+        self.shortcut_row(ui, "Hold-to-talk shortcut", ShortcutTarget::Hold);
+        self.shortcut_row(ui, "Start/stop shortcut", ShortcutTarget::Toggle);
+        help(ui, "Press once to start recording and again to stop.");
+        if self.draft.hotkey != self.saved.hotkey
+            || self.draft.toggle_hotkey != self.saved.toggle_hotkey
+        {
             help(
                 ui,
                 "Restart the dictation daemon after saving a new shortcut.",
@@ -478,14 +636,35 @@ impl Preferences {
         divider(ui);
         section(ui, "Transcription");
         ui.horizontal(|ui| {
+            let label = field_label(ui, "Language");
+            let before = self.draft.language;
+            ComboBox::from_id_salt("dictation language")
+                .width(CONTROL_WIDTH)
+                .truncate()
+                .selected_text(before.label())
+                .show_ui(ui, |ui| {
+                    for language in DictationLanguage::ALL {
+                        select_option(ui, &mut self.draft.language, language, language.label());
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+            if self.draft.language != DictationLanguage::English {
+                self.draft.live_english = false;
+            }
+        });
+        let english = self.draft.language == DictationLanguage::English;
+        ui.horizontal(|ui| {
             let label = field_label(ui, "Dictation mode");
             let live = &mut self.draft.live_english;
             ComboBox::from_id_salt("dictation mode")
-                .width(SELECT_WIDTH)
+                .width(CONTROL_WIDTH)
                 .selected_text(if *live { "Live English" } else { "Standard" })
                 .show_ui(ui, |ui| {
                     select_option(ui, live, false, "Standard");
-                    select_option(ui, live, true, "Live English");
+                    if english {
+                        select_option(ui, live, true, "Live English");
+                    }
                 })
                 .response
                 .labelled_by(label.id);
@@ -497,18 +676,151 @@ impl Preferences {
             );
             help(
                 ui,
-                "Install the Live English model from the manual, then restart dictation.",
+                "Download the model under Models, then restart dictation.",
             );
         } else {
-            if self.draft.live_english != self.saved.live_english {
-                help(ui, "Restart dictation after saving a change to the mode.");
+            setting_toggle(
+                ui,
+                "Insert text at natural pauses",
+                &mut self.draft.auto_insert,
+            );
+            if english {
+                self.standard_transcription(ui);
+            } else if self.draft.language == DictationLanguage::TaiwanMandarin {
+                help(
+                    ui,
+                    "Uses the Taiwan Mandarin model when installed. Output is Traditional Chinese.",
+                );
+            } else {
+                help(ui, "The Standard model writes in the selected language.");
             }
-            ui.checkbox(&mut self.draft.auto_insert, "Insert text at natural pauses");
-            self.standard_transcription(ui);
+        }
+        if self.draft.language != self.saved.language
+            || self.draft.live_english != self.saved.live_english
+        {
+            help(
+                ui,
+                "Save your changes and restart dictation to switch language or mode.",
+            );
         }
 
         divider(ui);
         self.sound_controls(ui);
+    }
+
+    fn shortcut_row(&mut self, ui: &mut Ui, title: &str, target: ShortcutTarget) {
+        let key = match target {
+            ShortcutTarget::Hold => Some(self.draft.hotkey.as_str()),
+            ShortcutTarget::Toggle => self.draft.toggle_hotkey.as_deref(),
+        };
+        let value = key.map_or_else(|| "Disabled".into(), shortcut::label);
+        ui.horizontal(|ui| {
+            let label = field_label(ui, title);
+            if ui
+                .add_sized(
+                    vec2(CONTROL_WIDTH, ROW_HEIGHT),
+                    Button::new(value).truncate(),
+                )
+                .labelled_by(label.id)
+                .on_hover_text("Choose a shortcut")
+                .clicked()
+            {
+                self.shortcut_capture = Some(Capture {
+                    target,
+                    presets: false,
+                    error: None,
+                });
+            }
+        });
+    }
+
+    fn apply_shortcut(&mut self, value: Option<String>) {
+        let Some(capture) = &mut self.shortcut_capture else {
+            return;
+        };
+        let other = match capture.target {
+            ShortcutTarget::Hold => self.draft.toggle_hotkey.as_deref(),
+            ShortcutTarget::Toggle => Some(self.draft.hotkey.as_str()),
+        };
+        if let (Some(value), Some(other)) = (&value, other)
+            && value.eq_ignore_ascii_case(other)
+        {
+            capture.error = Some("That key is already used by the other recording shortcut.");
+            return;
+        }
+        match capture.target {
+            ShortcutTarget::Hold => {
+                if let Some(value) = value {
+                    self.draft.hotkey = value;
+                }
+            }
+            ShortcutTarget::Toggle => self.draft.toggle_hotkey = value,
+        }
+        self.shortcut_capture = None;
+    }
+
+    fn shortcut_modal(&mut self, ctx: &GuiContext) {
+        let Some(capture) = &mut self.shortcut_capture else {
+            return;
+        };
+        let mut chosen = None;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("recording shortcut chooser")).show(ctx, |ui| {
+            ui.set_width(310.0);
+            section(
+                ui,
+                match capture.target {
+                    ShortcutTarget::Hold => "Hold-to-talk shortcut",
+                    ShortcutTarget::Toggle => "Start/stop shortcut",
+                },
+            );
+            if capture.presets {
+                ComboBox::from_id_salt("preset shortcut")
+                    .selected_text("Common keys")
+                    .width(CONTROL_WIDTH)
+                    .show_ui(ui, |ui| {
+                        for key in SHORTCUTS {
+                            if ui.selectable_label(false, shortcut::label(key)).clicked() {
+                                chosen = Some(Some((*key).into()));
+                                ui.close();
+                            }
+                        }
+                    });
+                if ui.button("Record a shortcut").clicked() {
+                    capture.presets = false;
+                    capture.error = None;
+                }
+            } else {
+                ui.label("Press a function key or a combination with Ctrl or Alt.");
+                if capture.target == ShortcutTarget::Hold {
+                    help(ui, "Use a single key for insertion while held.");
+                }
+                if ui.button("Choose from common keys").clicked() {
+                    capture.presets = true;
+                    capture.error = None;
+                }
+            }
+            if let Some(error) = capture.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                if capture.target == ShortcutTarget::Toggle
+                    && ui.button("Disable shortcut").clicked()
+                {
+                    chosen = Some(None);
+                }
+            });
+        });
+        if let Some(value) = chosen {
+            self.apply_shortcut(value);
+        } else if cancel
+            || (modal.is_top_modal
+                && !modal.any_popup_open
+                && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)))
+        {
+            self.shortcut_capture = None;
+        }
     }
 
     fn standard_transcription(&mut self, ui: &mut Ui) {
@@ -516,7 +828,7 @@ impl Preferences {
             let label = field_label(ui, "Output style");
             let profile = &mut self.draft.profile;
             ComboBox::from_id_salt("output style")
-                .width(SELECT_WIDTH)
+                .width(CONTROL_WIDTH)
                 .selected_text(profile_label(*profile))
                 .show_ui(ui, |ui| {
                     for option in [
@@ -535,7 +847,7 @@ impl Preferences {
             let label = field_label(ui, "Cleanup context");
             let context = &mut self.draft.cleanup_context;
             ComboBox::from_id_salt("cleanup context")
-                .width(SELECT_WIDTH)
+                .width(CONTROL_WIDTH)
                 .selected_text(context_label(*context))
                 .show_ui(ui, |ui| {
                     for option in [
@@ -552,16 +864,20 @@ impl Preferences {
         });
         help(
             ui,
-            "Use the last word, nearby text, or up to 3,200 characters of the focused field for local cleanup in supported apps.",
+            match self.draft.cleanup_context {
+                CleanupContext::Off => "Choose how much existing text to use for local cleanup.",
+                CleanupContext::LastWord => "Use the word immediately before the cursor.",
+                CleanupContext::Nearby => "Use text near the cursor in supported apps.",
+                CleanupContext::WholeField => {
+                    "Use up to 3,200 characters of the focused field in supported apps."
+                }
+            },
         );
     }
 
     fn sound_controls(&mut self, ui: &mut Ui) {
         section(ui, "Sound");
-        ui.checkbox(
-            &mut self.draft.sounds,
-            "Play a chime when recording starts and stops",
-        );
+        setting_toggle(ui, "Recording chimes", &mut self.draft.sounds);
         ui.horizontal(|ui| {
             let label = field_label(ui, "Chime volume");
             ui.scope(|ui| {
@@ -593,33 +909,39 @@ impl Preferences {
             _ => "Saved microphone",
         };
         ui.horizontal(|ui| {
+            const REFRESH_WIDTH: f32 = 76.0;
             let label = field_label(ui, "Microphone");
-            let selected_name = short_label(selected_name);
-            ComboBox::from_id_salt("microphone")
-                .width(SELECT_WIDTH)
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    select_option(ui, &mut self.draft.device, None, "System default");
-                    for device in &self.microphones.devices {
-                        select_option(
-                            ui,
-                            &mut self.draft.device,
-                            Some(device.name.clone()),
-                            &device.description,
-                        )
-                        .on_hover_text(&device.description);
-                    }
-                })
-                .response
-                .labelled_by(label.id)
-                .on_hover_text(description.as_deref().unwrap_or(""));
+            let display_name = short_label(selected_name);
+            let width = CONTROL_WIDTH - REFRESH_WIDTH - ui.spacing().item_spacing.x;
+            ui.allocate_ui_with_layout(
+                vec2(width, ROW_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ComboBox::from_id_salt("microphone")
+                        .width(width)
+                        .truncate()
+                        .selected_text(display_name)
+                        .show_ui(ui, |ui| {
+                            select_option(ui, &mut self.draft.device, None, "System default");
+                            for device in &self.microphones.devices {
+                                select_option(
+                                    ui,
+                                    &mut self.draft.device,
+                                    Some(device.name.clone()),
+                                    &device.description,
+                                )
+                                .on_hover_text(&device.description);
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id)
+                        .on_hover_text(selected_name);
+                },
+            );
             let refreshing = self.microphones.refreshing.is_some();
-            let refresh = if refreshing {
-                "Refreshing…"
-            } else {
-                "Refresh"
-            };
-            if ui.add_enabled(!refreshing, Button::new(refresh)).clicked() {
+            let refresh = if refreshing { "Wait…" } else { "Refresh" };
+            let refresh = Button::new(refresh).min_size(vec2(REFRESH_WIDTH, ROW_HEIGHT));
+            if ui.add_enabled(!refreshing, refresh).clicked() {
                 self.microphones.refresh(ui.ctx());
             }
         });
@@ -650,8 +972,10 @@ impl Preferences {
                 (Theme::Dark, "Dark"),
             ] {
                 let selected = self.draft.theme == theme;
-                let button =
-                    Button::new(selection_label(label, selected)).min_size(vec2(82.0, 38.0));
+                let button = Button::new(selection_label(label, selected)).min_size(vec2(
+                    (ui.max_rect().width() - 2.0 * ui.spacing().item_spacing.x) / 3.0,
+                    ROW_HEIGHT,
+                ));
                 if select_button(ui, button, label, selected).clicked() {
                     self.draft.theme = theme;
                     ui.ctx().set_theme(theme_preference(theme));
@@ -668,7 +992,7 @@ impl Preferences {
             .unwrap_or(&INDICATOR_STYLES[0]);
         indicator_preview(ui, *style, self.draft.overlay_particles);
         ui.add_space(4.0);
-        ui.label("Color");
+        ui.label("Indicator color");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 7.0;
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -678,143 +1002,85 @@ impl Preferences {
                     (texture.id(), vec2(14.0, 14.0)),
                     selection_label(style.label, selected),
                 )
-                .min_size(vec2(52.0, ROW_HEIGHT));
+                .min_size(vec2(66.0, ROW_HEIGHT));
                 if select_button(ui, button, style.label, selected).clicked() {
                     self.draft.overlay_color = style.color;
                 }
             }
         });
-        ui.checkbox(
+        setting_toggle(
+            ui,
+            "Expand glow while speaking",
             &mut self.draft.overlay_particles,
-            "Show particles while speaking",
         );
-        help(ui, "Particles follow the desktop’s animation setting.");
+        help(
+            ui,
+            "The glow fills the area just outside the window. It follows the desktop’s animation setting.",
+        );
+        setting_toggle(
+            ui,
+            "Show words as they’re inserted",
+            &mut self.draft.live_feedback,
+        );
     }
 
     fn words(&mut self, ui: &mut Ui) {
-        section(ui, "Preferred spellings");
-        help(
-            ui,
-            "Teach DelphiScribe how to write names, places, and phrases.",
-        );
-        ui.add_space(5.0);
-        let mut add_from_enter = false;
         let editing = self.word_form.editing.is_some();
+        let field_label = section(
+            ui,
+            if editing {
+                "Edit preferred spelling"
+            } else {
+                "Add a preferred spelling"
+            },
+        );
         let enter = ui.input(|input| input.key_pressed(Key::Enter) && input.modifiers.is_none());
-        ui.columns(2, |columns| {
-            let label = columns[0].label("Preferred spelling");
-            let word_width = columns[0].available_width();
-            let word = columns[0]
+        ui.horizontal(|ui| {
+            const ACTION_WIDTH: f32 = 110.0;
+            let width = ui.available_width() - ACTION_WIDTH - ui.spacing().item_spacing.x;
+            let word = ui
                 .add_sized(
-                    vec2(word_width, ROW_HEIGHT),
+                    vec2(width, ROW_HEIGHT),
                     TextEdit::singleline(&mut self.word_form.word)
                         .char_limit(MAX_CUSTOM_WORD_LENGTH)
-                        .hint_text("e.g. DelphiScribe"),
+                        .hint_text("Name, word, or phrase"),
                 )
-                .labelled_by(label.id);
+                .labelled_by(field_label.id)
+                .on_hover_text("Enter the spelling you want DelphiScribe to use.");
             if std::mem::take(&mut self.focus_word) {
                 word.request_focus();
             }
-
-            let label = columns[1].label("Heard as (optional)");
-            let alias_width = columns[1].available_width();
-            let alias = columns[1]
-                .add_sized(
-                    vec2(alias_width, ROW_HEIGHT),
-                    TextEdit::singleline(&mut self.word_form.heard_as)
-                        .char_limit(MAX_CUSTOM_WORD_LENGTH)
-                        .hint_text("e.g. Delphi scribe"),
-                )
-                .labelled_by(label.id);
-            if word.changed() || alias.changed() {
+            if word.changed() {
                 self.word_form.error = None;
             }
-            if enter {
-                if word.lost_focus() {
-                    alias.request_focus();
-                } else if alias.lost_focus() {
-                    add_from_enter = true;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
             let label = if editing { "Update word" } else { "Add word" };
+            let button = Button::new(label).min_size(vec2(ACTION_WIDTH, ROW_HEIGHT));
             if ui
-                .add_enabled(self.word_form.has_text(), Button::new(label))
+                .add_enabled(self.word_form.has_text(), button)
                 .on_disabled_hover_text("Enter the spelling you want to use.")
                 .clicked()
-                || add_from_enter
+                || (enter && word.lost_focus() && self.word_form.has_text())
             {
                 self.add_word();
             }
-            if editing && ui.button("Cancel edit").clicked() {
-                self.word_form = WordForm::default();
-                self.focus_word = true;
-            }
         });
+        help(ui, "Quick add · Super+Shift+D");
+        if editing && ui.button("Cancel edit").clicked() {
+            self.word_form = WordForm::default();
+            self.focus_word = true;
+        }
         if let Some(error) = &self.word_form.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
 
-        if self.draft.custom_words.is_empty() {
-            ui.add_space(7.0);
-            help(ui, "Added words will appear here.");
-        } else {
-            let (mut edit, mut remove) = (None, None);
-            for (index, entry) in self.draft.custom_words.iter().enumerate() {
-                ui.push_id(index, |ui| {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .button("Remove")
-                                .on_hover_text(format!("Remove {}", entry.word))
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                            if ui
-                                .button("Edit")
-                                .on_hover_text(format!("Edit {}", entry.word))
-                                .clicked()
-                            {
-                                edit = Some(entry.clone());
-                            }
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                ui.label(RichText::new(&entry.word).strong());
-                                if let Some(alias) = &entry.heard_as {
-                                    help(ui, &format!("Heard as {alias}"));
-                                }
-                            });
-                        });
-                    });
-                });
-            }
-            if let Some(index) = remove {
-                let removed = self.draft.custom_words.remove(index);
-                self.accepted
-                    .retain(|suggestion| suggestion != &removed.word);
-                if self.word_form.editing.as_deref() == Some(&removed.word) {
-                    self.word_form = WordForm::default();
-                    self.focus_word = true;
-                }
-            }
-            if let Some(entry) = edit {
-                self.word_form = WordForm {
-                    editing: Some(entry.word.clone()),
-                    word: entry.word,
-                    heard_as: entry.heard_as.unwrap_or_default(),
-                    error: None,
-                };
-                self.focus_word = true;
-            }
-        }
-
+        divider(ui);
+        self.word_rows(ui);
         divider(ui);
         section(ui, "Suggestions");
-        ui.checkbox(
-            &mut self.draft.suggest_words,
+        setting_toggle(
+            ui,
             "Suggest spellings from cleaned dictation",
+            &mut self.draft.suggest_words,
         );
         help(
             ui,
@@ -822,6 +1088,98 @@ impl Preferences {
         );
         if self.draft.suggest_words {
             self.suggestion_rows(ui);
+        }
+    }
+
+    fn word_rows(&mut self, ui: &mut Ui) {
+        const REMOVE_WIDTH: f32 = 72.0;
+        let count = self.draft.custom_words.len();
+        section(ui, &format!("Your words ({count})"));
+        if count == 0 {
+            help(ui, "Add a spelling above to start your list.");
+            return;
+        }
+        help(ui, "Focus a word · Enter to edit · Delete to remove");
+        ui.add_space(2.0);
+        let palette = Palette::for_theme(ui.ctx().theme());
+        let (mut edit, mut remove) = (None, None);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = WORD_ROW_HEIGHT;
+            ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+            for (index, entry) in self.draft.custom_words.iter().enumerate() {
+                ui.push_id(("word row", &entry.word), |ui| {
+                    ui.horizontal(|ui| {
+                        let width =
+                            ui.available_width() - REMOVE_WIDTH - ui.spacing().item_spacing.x;
+                        let selected = self.word_form.editing.as_deref() == Some(&entry.word);
+                        let button = Button::selectable(
+                            selected,
+                            (RichText::new(&entry.word).strong(), egui::Atom::grow()),
+                        )
+                        .truncate();
+                        let row = ui
+                            .add_sized(vec2(width, WORD_ROW_HEIGHT), button)
+                            .on_hover_text(&entry.word);
+                        row.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Edit {}", entry.word),
+                            )
+                        });
+                        if row.has_focus() {
+                            ui.painter().rect_stroke(
+                                row.rect.shrink(1.0),
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, palette.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let remove_label = format!("Remove {}", entry.word);
+                        let delete = ui
+                            .add_sized(
+                                vec2(REMOVE_WIDTH, WORD_ROW_HEIGHT),
+                                Button::new(RichText::new("Remove").weak())
+                                    .frame_when_inactive(false),
+                            )
+                            .on_hover_text(&remove_label);
+                        delete.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &remove_label)
+                        });
+                        let keyboard_delete = (row.has_focus() || delete.has_focus())
+                            && ui
+                                .input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete));
+                        if delete.clicked() || keyboard_delete {
+                            remove = Some(index);
+                        } else if row.clicked() {
+                            edit = Some(index);
+                        }
+                        ui.painter().hline(
+                            egui::Rangef::new(row.rect.left(), delete.rect.right()),
+                            row.rect.bottom() + 1.0,
+                            Stroke::new(1.0, palette.separator),
+                        );
+                    });
+                });
+            }
+        });
+        if let Some(index) = remove {
+            let removed = self.draft.custom_words.remove(index);
+            self.accepted
+                .retain(|suggestion| suggestion != &removed.word);
+            if self.word_form.editing.as_deref() == Some(&removed.word) {
+                self.word_form = WordForm::default();
+            }
+            self.focus_word = true;
+        }
+        if let Some(index) = edit {
+            let entry = self.draft.custom_words[index].clone();
+            self.word_form = WordForm {
+                editing: Some(entry.word.clone()),
+                word: entry.word,
+                error: None,
+            };
+            self.focus_word = true;
         }
     }
 
@@ -842,27 +1200,25 @@ impl Preferences {
             found = true;
             ui.push_id(("suggestion", suggestion), |ui| {
                 ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Dismiss").clicked() {
-                        dismiss = Some(suggestion.clone());
-                    }
-                    if ui.button("Add").clicked() {
-                        add = Some(suggestion.clone());
-                    }
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.label(RichText::new(suggestion).strong());
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), ROW_HEIGHT),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if ui.button("Dismiss").clicked() {
+                            dismiss = Some(suggestion.clone());
+                        }
+                        if ui.button("Add").clicked() {
+                            add = Some(suggestion.clone());
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.add(egui::Label::new(RichText::new(suggestion).strong()).truncate());
+                        });
+                    },
+                );
             });
         }
         if let Some(suggestion) = add
-            && self.change_words(
-                CustomWord {
-                    word: suggestion.clone(),
-                    heard_as: None,
-                },
-                None,
-            )
+            && self.change_words(suggestion.clone(), None)
         {
             self.accepted.push(suggestion);
         }
@@ -884,13 +1240,34 @@ impl Preferences {
 }
 
 impl eframe::App for Preferences {
+    fn raw_input_hook(&mut self, _ctx: &GuiContext, input: &mut egui::RawInput) {
+        let Some(capture) = &mut self.shortcut_capture else {
+            return;
+        };
+        if !capture.presets
+            && let Some((key, modifiers)) = shortcut::take_key(input)
+        {
+            if key == Key::Escape {
+                self.shortcut_capture = None;
+            } else if let Some(value) = shortcut::accelerator(key, modifiers) {
+                self.apply_shortcut(Some(value));
+            } else {
+                capture.error = Some("Use a function key or add Ctrl or Alt.");
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &GuiContext, _frame: &mut eframe::Frame) {
-        if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Enter)) {
+        if self.shortcut_capture.is_none()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Enter))
+        {
             self.save();
         }
         self.microphones.update();
         self.update_manual();
-        self.header(ctx);
+        self.models.update();
+        let compact = ctx.screen_rect().width() < COMPACT_WIDTH;
+        self.navigation(ctx, compact);
         self.footer(ctx);
         egui::CentralPanel::default()
             .frame(
@@ -899,15 +1276,27 @@ impl eframe::App for Preferences {
                     .inner_margin(Margin::symmetric(INSET, 16)),
             )
             .show(ctx, |ui| {
+                ui.label(RichText::new(self.page.label()).size(28.0).strong());
+                ui.add_space(12.0);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .id_salt(self.page.label())
                     .show(ui, |ui| {
-                        match self.page {
-                            Page::General => self.general(ui),
-                            Page::Appearance => self.appearance(ui),
-                            Page::Words => self.words(ui),
-                        }
+                        let palette = Palette::for_theme(ctx.theme());
+                        Frame::new()
+                            .fill(palette.surface)
+                            .stroke(Stroke::new(1.0, palette.separator))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                match self.page {
+                                    Page::General => self.general(ui),
+                                    Page::Appearance => self.appearance(ui),
+                                    Page::Words => self.words(ui),
+                                    Page::Models => self.models.show(ui),
+                                }
+                            });
                         if let Some(focused) = ui.memory(|memory| memory.focused())
                             && let Some(response) = ui.ctx().read_response(focused)
                             && response.layer_id == ui.layer_id()
@@ -920,12 +1309,14 @@ impl eframe::App for Preferences {
                         }
                     });
             });
+        self.shortcut_modal(ctx);
     }
 }
 
-fn section(ui: &mut Ui, name: &str) {
-    ui.heading(name);
-    ui.add_space(3.0);
+fn section(ui: &mut Ui, name: &str) -> egui::Response {
+    let label = ui.label(RichText::new(name).size(17.0).strong());
+    ui.add_space(2.0);
+    label
 }
 
 fn selection_label(label: &str, selected: bool) -> RichText {
@@ -946,13 +1337,81 @@ fn select_button(ui: &mut Ui, button: Button<'_>, label: &str, selected: bool) -
     response
 }
 
+fn setting_toggle(ui: &mut Ui, text: &str, value: &mut bool) {
+    let palette = Palette::for_theme(ui.ctx().theme());
+    let (rect, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, text)
+    });
+    let track = Rect::from_center_size(
+        egui::pos2(rect.right() - 17.0, rect.center().y),
+        vec2(34.0, 20.0),
+    );
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        text,
+        TextStyle::Body.resolve(ui.style()),
+        palette.text,
+    );
+    painter.rect(
+        track,
+        10,
+        if *value {
+            palette.accent
+        } else {
+            palette.chrome
+        },
+        Stroke::new(
+            1.0,
+            if *value {
+                palette.accent
+            } else {
+                palette.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(
+        egui::pos2(
+            if *value {
+                track.right() - 10.0
+            } else {
+                track.left() + 10.0
+            },
+            track.center().y,
+        ),
+        6.0,
+        if *value {
+            palette.accent_text
+        } else {
+            palette.quiet
+        },
+    );
+    if response.has_focus() || response.hovered() {
+        painter.rect_stroke(
+            track.expand(2.0),
+            12,
+            Stroke::new(1.0, palette.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 fn field_label(ui: &mut Ui, text: &str) -> egui::Response {
+    let label_width = ui.available_width() - CONTROL_WIDTH - ui.spacing().item_spacing.x;
     ui.allocate_ui_with_layout(
-        vec2(LABEL_WIDTH, ROW_HEIGHT),
+        vec2(label_width, ROW_HEIGHT),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.set_min_width(LABEL_WIDTH);
-            ui.label(text)
+            ui.set_min_width(label_width);
+            ui.add(egui::Label::new(text).wrap())
         },
     )
     .inner
@@ -972,9 +1431,9 @@ fn select_option<T: PartialEq>(
 }
 
 fn divider(ui: &mut Ui) {
-    ui.add_space(5.0);
+    ui.add_space(7.0);
     ui.separator();
-    ui.add_space(5.0);
+    ui.add_space(6.0);
 }
 
 fn help(ui: &mut Ui, text: &str) {
@@ -988,13 +1447,6 @@ fn short_label(value: &str) -> String {
         format!("{prefix}…")
     } else {
         value.to_owned()
-    }
-}
-
-fn shortcut_label(key: &str) -> &str {
-    match key {
-        "Scroll_Lock" => "Scroll Lock",
-        _ => key,
     }
 }
 
@@ -1152,20 +1604,40 @@ impl IndicatorStyle {
     }
 }
 
-fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, particles: bool) {
+fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, glow: bool) {
     let palette = Palette::for_theme(ui.ctx().theme());
     let height = (ui.clip_rect().height() - 154.0).clamp(90.0, 128.0);
     let (area, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
     let painter = ui.painter_at(area);
-    painter.rect_filled(area, CornerRadius::same(8), palette.chrome);
+    painter.rect(
+        area,
+        CornerRadius::same(8),
+        palette.background,
+        Stroke::new(1.0, palette.separator),
+        egui::StrokeKind::Inside,
+    );
 
     let sample = Rect::from_center_size(
         area.center(),
         vec2(area.width().min(460.0) * 0.68, height * 0.56),
     );
-    painter.rect_filled(sample, CornerRadius::same(7), Color32::from_rgb(16, 29, 39));
     let outline = rounded_outline(sample, 7.0);
+    if glow {
+        for (width, opacity) in [
+            (48.0, 0.08),
+            (36.0, 0.12),
+            (26.0, 0.19),
+            (16.0, 0.25),
+            (8.0, 0.34),
+        ] {
+            painter.add(egui::Shape::closed_line(
+                outline.clone(),
+                style.stroke(width * 0.45, opacity * 0.65, false),
+            ));
+        }
+    }
+    painter.rect_filled(sample, CornerRadius::same(7), Color32::from_rgb(16, 29, 39));
     painter.add(egui::Shape::closed_line(
         outline.clone(),
         style.stroke(8.0, 0.11, false),
@@ -1200,22 +1672,6 @@ fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, particles: bool) {
     ));
     painter.add(egui::Shape::line(reflection, style.stroke(1.2, 0.47, true)));
     painter.add(egui::Shape::line(points, style.stroke(2.0, 1.0, true)));
-    if particles {
-        for (position, height, size) in [
-            (0.17, 8.0, 1.5),
-            (0.26, 23.0, 1.4),
-            (0.39, 16.0, 1.8),
-            (0.48, 36.0, 1.5),
-            (0.59, 29.0, 1.9),
-            (0.67, 14.0, 1.7),
-            (0.79, 20.0, 1.5),
-            (0.86, 10.0, 1.1),
-        ] {
-            let x = sample.center().x + span * (position - 0.5);
-            let color = style.tint(position, true);
-            painter.circle_filled(pos2(x, sample.bottom() - height), size, color);
-        }
-    }
 }
 
 fn rounded_outline(rect: Rect, radius: f32) -> Vec<egui::Pos2> {
@@ -1263,10 +1719,10 @@ impl Palette {
         match theme {
             egui::Theme::Dark => Self {
                 background: Color32::from_rgb(16, 35, 45),
-                chrome: Color32::from_rgb(24, 51, 62),
+                chrome: Color32::from_rgb(20, 43, 53),
                 surface: Color32::from_rgb(24, 51, 62),
                 border: Color32::from_rgb(120, 146, 153),
-                separator: Color32::from_rgb(73, 100, 108),
+                separator: Color32::from_rgb(50, 76, 87),
                 text: Color32::from_rgb(242, 244, 238),
                 quiet: Color32::from_rgb(178, 199, 203),
                 accent: Color32::from_rgb(128, 222, 207),
@@ -1308,9 +1764,9 @@ fn install_styles(ctx: &GuiContext) {
                 .text_styles
                 .insert(TextStyle::Small, FontId::proportional(13.0));
             style.spacing.interact_size = vec2(48.0, ROW_HEIGHT);
-            style.spacing.item_spacing = vec2(8.0, 5.0);
+            style.spacing.item_spacing = vec2(8.0, 4.0);
             style.spacing.button_padding = vec2(10.0, 4.0);
-            style.spacing.slider_width = 112.0;
+            style.spacing.slider_width = 90.0;
             style.spacing.scroll.floating = false;
             let visuals = &mut style.visuals;
             visuals.window_fill = palette.chrome;
@@ -1334,10 +1790,11 @@ fn install_styles(ctx: &GuiContext) {
                 widget.fg_stroke.color = palette.text;
                 widget.bg_fill = palette.surface;
                 widget.weak_bg_fill = palette.surface;
-                widget.bg_stroke = Stroke::new(1.0, palette.border);
-                widget.corner_radius = CornerRadius::same(5);
+                widget.bg_stroke = Stroke::new(1.0, palette.separator);
+                widget.corner_radius = CornerRadius::same(6);
                 widget.expansion = 0.0;
             }
+            widgets.hovered.bg_stroke = Stroke::new(1.5, palette.accent);
             widgets.hovered.weak_bg_fill =
                 palette.surface.lerp_to_gamma(palette.accent_surface, 0.4);
             widgets.active.bg_stroke = Stroke::new(2.0, palette.accent);

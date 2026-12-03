@@ -5,8 +5,8 @@ export const WAVE_BASELINE = 40;
 
 const BAND_COUNT = 6;
 const REST_THRESHOLD = 0.025;
-const PARTICLE_THRESHOLD = 0.16;
-const MAX_PARTICLES = 7;
+const HALO_NOISE_FLOOR = 0.035;
+const HALO_LEVEL_RANGE = 0.35;
 const TAU = 2 * Math.PI;
 
 function clamp(value) {
@@ -57,8 +57,6 @@ export class RecordingWave {
     constructor() {
         this._values = Array(BAND_COUNT).fill(0);
         this._targets = Array(BAND_COUNT).fill(0);
-        this._particles = [];
-        this._particlesEnabled = false;
         this.reset();
     }
 
@@ -67,23 +65,20 @@ export class RecordingWave {
         this._targets.fill(0);
         this._time = null;
         this._phase = 0;
-        this._loudness = 0;
-        this._particleWait = 0;
-        this._particles.length = 0;
+        this._halo = 0;
+        this._haloTarget = 0;
     }
 
-    setParticles(enabled) {
-        this._particlesEnabled = enabled;
-        if (!enabled)
-            this._particles.length = 0;
+    get haloOpacity() {
+        return Math.round(this._halo * 255);
     }
 
-    setAudio(bands, level) {
+    setAudio(levels, level) {
         const loudness = Number.isFinite(level) ? clamp(level) : 0;
-        this._loudness = loudness;
+        // Audio levels are already scaled RMS. Lift quieter syllables above the noise floor.
+        this._haloTarget = Math.sqrt(clamp((loudness - HALO_NOISE_FLOOR) / HALO_LEVEL_RANGE));
         for (let i = 0; i < BAND_COUNT; i++) {
-            const band = bands?.[i];
-            const amplitude = Number.isFinite(band) ? clamp((band - 2) / 16) : loudness;
+            const amplitude = Number.isFinite(levels[i]) ? clamp(levels[i]) : loudness;
             this._targets[i] = Math.max(amplitude, loudness * 0.65);
         }
         return this._targets.some(value => value > REST_THRESHOLD);
@@ -92,20 +87,20 @@ export class RecordingWave {
     tick(now) {
         const delta = this._time === null ? 1 / 60 : Math.min(0.05, now - this._time);
         this._time = now;
+        const attack = 1 - Math.exp(-delta / 0.048);
+        const release = 1 - Math.exp(-delta / 0.12);
+        const smooth = (previous, target) => previous +
+            (target - previous) * (target > previous ? attack : release);
         let peak = 0;
         for (let i = 0; i < BAND_COUNT; i++) {
-            const previous = this._values[i];
-            const target = this._targets[i];
-            const timeConstant = target > previous ? 0.048 : 0.12;
-            this._values[i] += (target - previous) * (1 - Math.exp(-delta / timeConstant));
+            this._values[i] = smooth(this._values[i], this._targets[i]);
             peak = Math.max(peak, this._values[i]);
         }
+        this._halo = smooth(this._halo, this._haloTarget);
         this._phase = (this._phase + delta * (1.25 + peak * 0.8)) % 1;
-        if (this._particlesEnabled)
-            this._tickParticles(delta, peak);
 
-        if (peak <= REST_THRESHOLD &&
-            this._targets.every(value => value <= REST_THRESHOLD) && !this._particles.length) {
+        if (peak <= REST_THRESHOLD && this._halo <= REST_THRESHOLD &&
+            this._targets.every(value => value <= REST_THRESHOLD)) {
             this.reset();
             return false;
         }
@@ -121,33 +116,6 @@ export class RecordingWave {
         const carrier = 0.5 + 0.4 * Math.sin(TAU * (2.2 * progress - this._phase)) +
             0.1 * Math.sin(TAU * (3.1 * progress + this._phase));
         return 37 * amplitude * taper * carrier;
-    }
-
-    _tickParticles(delta, peak) {
-        for (let index = this._particles.length - 1; index >= 0; index--) {
-            const particle = this._particles[index];
-            particle.age += delta;
-            if (particle.age >= particle.life)
-                this._particles.splice(index, 1);
-        }
-        this._particleWait -= delta;
-        const energy = Math.min(peak, this._loudness);
-        if (energy < PARTICLE_THRESHOLD || this._particleWait > 0 || this._particles.length >= MAX_PARTICLES)
-            return;
-
-        const x = 0.27 + 0.46 * Math.random();
-        const y = Math.max(8, WAVE_BASELINE - this._height(x) - 3);
-        this._particles.push({
-            x,
-            y,
-            age: 0,
-            life: 0.32 + 0.14 * Math.random(),
-            drift: (Math.random() - 0.5) * 0.11,
-            lift: Math.min(y - 3, 9 + 8 * energy),
-            radius: 0.8 + 0.75 * Math.random(),
-            alpha: 0.4 + 0.5 * energy,
-        });
-        this._particleWait = 0.15 - 0.085 * energy;
     }
 
     draw(cr, width, baseline, palette, gradientLeft, gradientWidth) {
@@ -166,15 +134,5 @@ export class RecordingWave {
         setInk(cr, palette.trace, 1, gradientLeft, gradientWidth);
         cr.setLineWidth(2);
         cr.stroke();
-
-        for (const particle of this._particles) {
-            const progress = particle.age / particle.life;
-            const x = (particle.x + particle.drift * progress) * width;
-            const y = particle.y - particle.lift * progress;
-            const alpha = Math.sin(Math.PI * progress) * particle.alpha;
-            setInk(cr, palette.trace, alpha, gradientLeft, gradientWidth);
-            cr.arc(x, y, particle.radius, 0, TAU);
-            cr.fill();
-        }
     }
 }

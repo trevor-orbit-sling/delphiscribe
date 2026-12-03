@@ -28,9 +28,13 @@ gnome-extensions enable delphiscribe@delphiscribe.local
 
 **F8** is the default. Hold F8 to speak. DelphiScribe inserts completed phrases during pauses and flushes the remaining speech when you release the key. **Escape** cancels the remaining dictation. If the destination changes, retrieve the result with `./scripts/delphiscribe last`. Add `--raw` for the original. The daemon retains this result until the next successful dictation or exit.
 
-Open **DelphiScribe** from the applications menu or run `./scripts/delphiscribe settings`. The settings window controls the shortcut, input, output style, pause insertion, chime volume and appearance. Under **Appearance**, choose a system, light, or dark theme and an Ice, Mint, Amber, Orchid, or Rainbow recording outline. Optional particles follow speech. Settings apply on the next dictation. Shortcut changes take effect when the daemon restarts. `--hotkey` and `--device` override saved settings. Press Ctrl+C in the daemon terminal to stop.
+Open **DelphiScribe** from the applications menu or run `./scripts/delphiscribe settings`. Under **Appearance**, choose a theme and a recording color. Enable **Expand glow while speaking** to fill the area just outside the focused window with color that follows speech. Settings apply on the next dictation. Shortcut and language changes take effect when the daemon restarts. `--hotkey`, `--device` and `--language` override saved settings.
 
-Open **Learned words** with **Super+Shift+D** or `./scripts/delphiscribe settings --words`. Add a preferred spelling and, optionally, a transcription it replaces. For example, `delphi scribe` can become `DelphiScribe`. Press **Ctrl+Enter** to add the word and save. Optional suggestions offer likely names and spellings from completed dictations for your review.
+Click a shortcut in **General settings** and press a function key or a combination with Ctrl or Alt. **Choose from common keys** includes Pause and Scroll Lock. For **Start/stop shortcut**, press once to start and again to finish. Single-key hold-to-talk can insert while the key is held. Save and restart the daemon after editing either shortcut.
+
+Select **Spanish**, **French**, or **Mandarin (Traditional)** under **General settings → Language**. All three use offline Standard dictation. Taiwan Mandarin uses Qwen3-ASR 0.6B when that model is installed under **Models**, and otherwise uses Cohere. Traditional Chinese conversion runs locally. Live English and transcript cleanup are available for English.
+
+Open the DelphiScribe icon in the GNOME top bar for Settings and Learned words. You can also open **Learned words** with **Super+Shift+D** or `./scripts/delphiscribe settings --words`. Type the word or phrase as you want it written and press **Enter** to add it to the list. Press **Ctrl+Enter** to save. Optional suggestions offer likely names and spellings from completed dictations for your review.
 
 Cleanup can use the last word, nearby text, or up to 3,200 characters from the focused text field when the app exposes it through accessibility. It uses that context locally. A much shorter lookup provides spacing at the cursor even with cleanup context off. Password fields are excluded. Some editors do not expose the cursor or text.
 
@@ -42,7 +46,7 @@ Live English keeps the microphone open while the local decoder inserts completed
 ./scripts/install-live-model
 ```
 
-Select **Live English** in General settings and restart the daemon. From a terminal, use `delphiscribe serve --live` to opt in or `delphiscribe serve --phrase` to use Standard for that launch. Stop a daemon you already started before starting another. Run `delphiscribe doctor` to check that GNOME has loaded extension v2 or newer. If it reports an older running version, sign out and back in or run [the reload helper](scripts/reload-gnome.js) from GNOME Looking Glass.
+Download **Live English** under **Models**, select the mode in General settings, and restart the daemon. From a terminal, use `delphiscribe serve --live` to opt in or `delphiscribe serve --phrase` to use Standard for that launch. Stop a daemon you already started before starting another. Run `delphiscribe doctor` to check the running extension. If it reports an older running version, sign out and back in or run [the reload helper](scripts/reload-gnome.js) from GNOME Looking Glass.
 
 `delphiscribe last` retrieves the latest transcript from the current dictation or the daemon’s most recent result. Add `--save-last` when starting the daemon to keep a private copy of the latest processed text across restarts. This stores only the latest raw and formatted text under `$XDG_STATE_HOME/delphiscribe` (normally `~/.local/state/delphiscribe`). `delphiscribe last --clear-saved` removes the saved checkpoint.
 
@@ -50,10 +54,12 @@ Select **Live English** in General settings and restart the daemon. From a termi
 
 ## Models
 
-Put the model files in `$XDG_DATA_HOME/delphiscribe/models`, with `~/.local/share` as the standard data root. Select other files with `--asr-model` and `--cleanup-model`.
+The **Models** page checks and downloads the supported Live English and Standard models. If a default model file differs, you can install the supported version and keep the old file as a backup. Restart dictation after replacing a model in use.
+
+The model folder is `$XDG_DATA_HOME/delphiscribe/models`, with `~/.local/share` as the standard data root. Select other files with `--asr-model` and `--cleanup-model`.
 
 - Put [Cohere Transcribe Q4_K_M](https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/main/cohere-transcribe-03-2026-Q4_K_M.gguf) in the folder as `cohere-transcribe-03-2026-Q4_K_M.gguf`.
-- Put an S1-mini cleanup GGUF in the folder as `s1-mini-q4_k_m.gguf`. This model covers English. Use `--no-cleanup` to run with just the transcription model.
+- For optional English cleanup, put an S1-mini GGUF in the folder as `s1-mini-q4_k_m.gguf`. Standard dictation works with just its transcription model. Use `--no-cleanup` to skip cleanup when the file is installed.
 
 Pass `--cpu` to force CPU inference or `--no-cleanup` to run Cohere alone. Both models stay loaded while the daemon runs. Cleanup uses a private Unix socket.
 

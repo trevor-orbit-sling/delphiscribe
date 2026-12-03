@@ -32,6 +32,17 @@ EOF_DESKTOP
 chmod 644 "$launcher"
 mv -f -- "$launcher" "$applications/org.delphiscribe.DelphiScribe.desktop"
 
+tray_launcher="$(mktemp "$applications/.delphiscribe-tray.XXXXXXXX")"
+trap 'rm -f -- "$launcher" "$tray_launcher"' EXIT
+while IFS= read -r line; do
+    case "$line" in
+        Exec=*) printf 'Exec="%s" tray\n' "$exec_path" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < "$root/platforms/linux/org.delphiscribe.DelphiScribe.Tray.desktop" > "$tray_launcher"
+chmod 644 "$tray_launcher"
+mv -f -- "$tray_launcher" "$applications/org.delphiscribe.DelphiScribe.Tray.desktop"
+
 cli="$HOME/.local/bin/delphiscribe"
 mkdir -p "$(dirname -- "$cli")"
 if [[ ! -e "$cli" && ! -L "$cli" ]]; then

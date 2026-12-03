@@ -55,6 +55,7 @@ if [[ -f "$runtime/LICENSE" ]]; then
 fi
 install -m 0644 "$repo/assets/README.md" "$contents/Resources/Notices/cabin-call.md"
 install -m 0644 "$repo/assets/cabin-call-start.wav" "$repo/assets/cabin-call-stop.wav" "$contents/Resources/"
+install -m 0644 "$repo/assets/brand/delphiscribe-status.png" "$contents/Resources/"
 install -m 0644 "$here/Info.plist" "$contents/Info.plist"
 
 xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O \

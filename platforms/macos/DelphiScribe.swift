@@ -103,9 +103,13 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func configureMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let symbol = NSImage(systemSymbolName: "waveform", accessibilityDescription: "DelphiScribe")
-        statusItem.button?.image = symbol
+        let icon = Bundle.main.url(forResource: "delphiscribe-status", withExtension: "png")
+            .flatMap { NSImage(contentsOf: $0) }
+        icon?.size = NSSize(width: 16, height: 16)
+        icon?.isTemplate = true
+        statusItem.button?.image = icon ?? NSImage(systemSymbolName: "waveform", accessibilityDescription: "DelphiScribe")
         statusItem.button?.setAccessibilityLabel("DelphiScribe")
+        statusItem.button?.toolTip = "DelphiScribe"
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self

@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 const RATE: usize = 16_000;
 const LIMIT: usize = RATE * 120;
 const BLOCK: usize = 320;
-const LIVE_CHUNK: usize = BLOCK * 4;
+const LIVE_CHUNK: usize = BLOCK * 2;
 const SILENCE_RMS: f32 = 0.0018;
 const PHRASE_RMS: f32 = 0.004;
 const PADDING: usize = RATE / 7;

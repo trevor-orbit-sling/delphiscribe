@@ -8,11 +8,13 @@ Run the diagnostic from the desktop where you use DelphiScribe. It identifies th
 
 ## Desktop support
 
-GNOME Wayland has the DelphiScribe adapter for hold-to-talk, target checks, text insertion, and the voice-reactive window indicator. Install and enable the Shell extension, then start the daemon as the same desktop user. GNOME Shell provides the target window identity and frame geometry. [GNOME setup](../README.md#run-on-fedora) · [Mutter window frame API](https://gnome.pages.gitlab.gnome.org/mutter/meta/method.Window.get_frame_rect.html)
+GNOME Wayland has the DelphiScribe adapter for hold-to-talk, target checks, text insertion, and the voice-reactive window indicator. The Shell extension adds a top-bar button for Settings and Learned words. Install and enable the extension, then start the daemon as the same desktop user. GNOME Shell provides the target window identity and frame geometry. [GNOME setup](../README.md#run-on-fedora) · [Mutter window frame API](https://gnome.pages.gitlab.gnome.org/mutter/meta/method.Window.get_frame_rect.html)
 
 If the diagnostic reports an older version of the extension in memory, reload the extension or sign out and back in to start using the installed version.
 
-For KDE Plasma, Sway, Hyprland, COSMIC, GNOME X11, and other display sessions, the diagnostic identifies the environment and reports any discovered platform capabilities. For these sessions and headless machines, the available workflow is local file transcription with a 16 kHz mono PCM WAV.
+On KDE Plasma, open **DelphiScribe Tray** from the launcher or run `delphiscribe tray`. Click the icon to open Settings, or right-click for Learned words and Quit. An AppImage can start the tray with the same `tray` argument.
+
+For KDE Plasma, Sway, Hyprland, COSMIC, GNOME X11, and other display sessions, the diagnostic identifies the environment and reports any discovered platform capabilities. These sessions and headless machines support local file transcription with a 16 kHz mono PCM WAV.
 
 ```sh
 delphiscribe transcribe recording.wav

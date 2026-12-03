@@ -262,6 +262,16 @@ impl DictationService {
         &self.hotkey
     }
 
+    fn toggle_shortcut(&self) -> String {
+        self.settings
+            .lock()
+            .unwrap()
+            .settings
+            .toggle_hotkey
+            .clone()
+            .unwrap_or_default()
+    }
+
     fn start(&self, app: &str, window: u64) -> fdo::Result<(u64, String)> {
         self.start_recording(app, window, 0, "").map_err(failed)
     }
@@ -694,13 +704,24 @@ fn append_phrase(output: &mut String, phrase: &str) {
     if phrase.is_empty() {
         return;
     }
+    let adjoining_han =
+        output.chars().next_back().is_some_and(is_han) && phrase.chars().next().is_some_and(is_han);
     if !output.is_empty()
+        && !adjoining_han
         && !output.ends_with([' ', '\n', '\t', '(', '[', '{'])
-        && !phrase.starts_with([',', '.', ';', ':', '!', '?', ')', ']', '}'])
+        && !output.ends_with(['。', '，', '、', '；', '：', '！', '？', '「', '『', '（'])
+        && !phrase.starts_with([
+            ',', '.', ';', ':', '!', '?', ')', ']', '}', '。', '，', '、', '；', '：', '！', '？',
+            '」', '』', '）',
+        ])
     {
         output.push(' ');
     }
     output.push_str(phrase);
+}
+
+fn is_han(char: char) -> bool {
+    matches!(char, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
 
 fn failed(error: impl std::fmt::Display) -> fdo::Error {
@@ -714,6 +735,15 @@ pub async fn proxy(connection: &zbus::Connection) -> Result<zbus::Proxy<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joins_mandarin_phrases_without_splitting_han_text() {
+        let mut output = String::new();
+        for phrase in ["今天說", "臺灣華語", "。", "天氣很好"] {
+            append_phrase(&mut output, phrase);
+        }
+        assert_eq!(output, "今天說臺灣華語。天氣很好");
+    }
 
     #[test]
     fn phrase_join_respects_spacing_and_punctuation() {

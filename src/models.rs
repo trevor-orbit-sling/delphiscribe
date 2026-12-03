@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, Stream};
 
-use crate::{audio::trim_silence, live, profile::Profile, vocabulary::Vocabulary};
+use crate::{
+    audio::trim_silence, live, profile::Profile, settings::DictationLanguage,
+    vocabulary::Vocabulary,
+};
 
 const CLEANUP_SYSTEM: &str = "You are a text normalizer for speech-to-text transcripts. The input begins with a control line specifying the styling, structure, and context settings; clean the transcript to match those settings and output only the cleaned text.";
 
@@ -23,6 +26,7 @@ pub struct ModelConfig {
     pub llama: PathBuf,
     pub cpu: bool,
     pub live: bool,
+    pub language: DictationLanguage,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -39,6 +43,8 @@ pub struct Engine {
     normalizer: Option<Normalizer>,
     pub backend: String,
     pub live: bool,
+    options: RunOptions,
+    traditional: Option<opencc_fmmseg::OpenCC>,
 }
 
 impl Engine {
@@ -58,6 +64,10 @@ impl Engine {
         .with_context(|| format!("load transcription model {}", config.asr.display()))?;
         let backend = model.backend().to_string();
         let mut session = model.session()?;
+        let options = RunOptions {
+            language: Some(config.language.code().to_owned()),
+            ..Default::default()
+        };
         // Pay the first graph allocation before the hotkey is advertised.
         let normalizer = if config.live {
             ensure!(
@@ -72,7 +82,7 @@ impl Engine {
             None
         } else {
             session
-                .run(&vec![0.0; 8_000], &RunOptions::default())
+                .run(&vec![0.0; 8_000], &options)
                 .context("warm transcription")?;
             config
                 .cleanup
@@ -85,6 +95,9 @@ impl Engine {
             normalizer,
             backend,
             live: config.live,
+            options,
+            traditional: (config.language == DictationLanguage::TaiwanMandarin)
+                .then(opencc_fmmseg::OpenCC::new),
         })
     }
 
@@ -110,13 +123,17 @@ impl Engine {
         let began = Instant::now();
         let raw = self
             .session
-            .run(samples, &RunOptions::default())?
+            .run(samples, &self.options)?
             .text
             .trim()
             .to_owned();
         let asr_ms = began.elapsed().as_millis();
+        let text = match &self.traditional {
+            Some(converter) => vocabulary.apply(&converter.s2twp(&raw, true)),
+            None => vocabulary.apply(&raw),
+        };
         let mut result = Transcript {
-            text: vocabulary.apply(&raw),
+            text,
             raw,
             asr_ms,
             ..Transcript::default()

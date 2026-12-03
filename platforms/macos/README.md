@@ -4,7 +4,7 @@ DelphiScribe is a menu bar app for macOS 13 or later. It runs an English transcr
 
 ## Set up
 
-1. Open the app and click the waveform icon in the menu bar.
+1. Open the app and click the DelphiScribe delta in the menu bar.
 2. Choose **Set Up Permissions**. In System Settings, allow DelphiScribe in **Accessibility**, **Input Monitoring**, and **Microphone**. Reopen the app if macOS asks you to.
 3. Download the [Parakeet Unified English GGUF model](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf). Select its `parakeet-unified-en-0.6b-Q4_K_M.gguf` file with **Choose Local Model**, or place that filename in `~/Library/Application Support/DelphiScribe/models/` and choose **Reload Engine**. The [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) applies to the model.
 

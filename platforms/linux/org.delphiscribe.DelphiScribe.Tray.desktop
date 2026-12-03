@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DelphiScribe Tray
+Comment=Show DelphiScribe in the system tray
+Exec=delphiscribe tray
+Icon=org.delphiscribe.DelphiScribe
+Terminal=false
+Categories=Utility;Accessibility;
+OnlyShowIn=KDE;

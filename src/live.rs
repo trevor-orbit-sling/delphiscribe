@@ -4,9 +4,11 @@ use transcribe_cpp::{
 
 use crate::vocabulary::Vocabulary;
 
-const CHUNK_MS: i32 = 560;
+// Parakeet's trained (70, 2, 4) window at 80 ms per encoder frame.
+const CHUNK_MS: i32 = 160;
+const RIGHT_MS: i32 = 320;
 const LEFT_MS: i32 = 5600;
-pub const WARM_SAMPLES: usize = (CHUNK_MS * 2 * 16) as usize;
+pub const WARM_SAMPLES: usize = ((CHUNK_MS + RIGHT_MS) * 16) as usize;
 
 pub fn open(session: &mut Session) -> transcribe_cpp::Result<Stream<'_>> {
     session.stream(
@@ -16,7 +18,7 @@ pub fn open(session: &mut Session) -> transcribe_cpp::Result<Stream<'_>> {
                 ParakeetBufferedStreamOptions {
                     left_ms: Some(LEFT_MS),
                     chunk_ms: Some(CHUNK_MS),
-                    right_ms: Some(CHUNK_MS),
+                    right_ms: Some(RIGHT_MS),
                 },
             )),
             ..StreamOptions::default()

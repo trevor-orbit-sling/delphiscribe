@@ -8,6 +8,8 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 
 import {Overlay} from './overlay.js';
@@ -15,7 +17,7 @@ import {Overlay} from './overlay.js';
 const SERVICE = 'org.delphiscribe.DelphiScribe';
 const PATH = '/org/delphiscribe/DelphiScribe';
 const SETTINGS_APP = 'org.delphiscribe.DelphiScribe.desktop';
-const NEXT_INTERVAL_US = 96_000;
+const NEXT_INTERVAL_US = 64_000;
 const PASTE_INTERVAL_US = 120_000;
 const MAX_CLIPBOARD_BYTES = 128 * 1024 * 1024;
 const TEXT_MIME = 'text/plain;charset=utf-8';
@@ -96,6 +98,7 @@ export default class DelphiScribe extends Extension {
         this._overlay = new Overlay();
         this._tracker = Shell.WindowTracker.get_default();
         this._hold = 0;
+        this._toggle = 0;
         this._learnedWords = 0;
         this._escape = 0;
         this._session = null;
@@ -103,18 +106,25 @@ export default class DelphiScribe extends Extension {
         this._clipboard = null;
         this._clipboardGeneration = 0;
         this._lastPasteTime = 0;
+        this._addPanel();
         const selection = global.display.get_selection();
         this._signals = [
             [global.display, global.display.connect('accelerator-activated', (_display, action) => {
                 if (action === this._hold)
-                    this._press();
+                    this._press(false);
+                else if (action === this._toggle) {
+                    if (this._session?.toggle)
+                        this._release();
+                    else if (!this._session)
+                        this._press(true);
+                }
                 else if (action === this._escape)
                     this._cancel();
                 else if (action === this._learnedWords && !this._session)
                     this._openLearnedWords();
             })],
             [global.display, global.display.connect('accelerator-deactivated', (_display, action) => {
-                if (action === this._hold)
+                if (action === this._hold && this._session && !this._session.toggle)
                     this._release();
             })],
             [global.display, global.display.connect('notify::focus-window', () => {
@@ -122,6 +132,7 @@ export default class DelphiScribe extends Extension {
                 const focused = global.display.focus_window;
                 if (session && session.window !== focused && !session.targetChanged) {
                     session.targetChanged = true;
+                    this._overlay.clearTranscript();
                     this._reportFocusLoss(session, windowId(focused));
                 }
             })],
@@ -147,12 +158,16 @@ export default class DelphiScribe extends Extension {
         for (const [object, signal] of this._signals)
             object.disconnect(signal);
         this._keyboard = null;
+        this._panel.destroy();
+        this._panel = null;
+        this._panelStatus = null;
         this._overlay.destroy();
         this._overlay = null;
     }
 
     async _attach(owner) {
         this._owner = owner;
+        this._panelStatus.label.text = 'Connecting to dictation';
         try {
             const [key] = await call(owner, 'Config');
             if (owner !== this._owner)
@@ -160,29 +175,66 @@ export default class DelphiScribe extends Extension {
             this._hold = this._grab(key, true);
             this._streaming = !key.includes('<');
             this._learnedWords = this._grab('<Super><Shift>d');
+            this._panelStatus.label.text = this._hold ? 'Ready to dictate' : 'Shortcut unavailable';
             if (!this._hold)
                 Main.notify('DelphiScribe', 'The dictation shortcut is unavailable. Choose another key.');
+            const [toggle] = await call(owner, 'ToggleShortcut', '()', [], 1000).catch(() => ['']);
+            if (owner === this._owner && toggle) {
+                this._toggle = this._grab(toggle);
+                if (!this._toggle)
+                    Main.notify('DelphiScribe', 'The start/stop shortcut is unavailable. Choose another key.');
+            }
         } catch (error) {
-            if (owner === this._owner)
+            if (owner === this._owner) {
+                this._panelStatus.label.text = 'Couldn’t connect to dictation';
                 console.error(error);
+            }
         }
     }
 
     _detach() {
         this._cancel();
         this._ungrab(this._hold);
+        this._ungrab(this._toggle);
         this._ungrab(this._learnedWords);
         this._hold = 0;
+        this._toggle = 0;
         this._learnedWords = 0;
         this._owner = null;
+        this._panelStatus.label.text = 'Dictation service is off';
     }
 
     _openLearnedWords() {
+        this._openSettings('LearnedWords');
+    }
+
+    _addPanel() {
+        this._panel = new PanelMenu.Button(0.0, 'DelphiScribe');
+        this._panel.add_child(new St.Icon({
+            gicon: new Gio.FileIcon({file: this.dir.get_child('delphiscribe-symbolic.svg')}),
+            style_class: 'system-status-icon',
+        }));
+        this._panelStatus = new PopupMenu.PopupMenuItem('Dictation service is off', {reactive: false});
+        this._panel.menu.addMenuItem(this._panelStatus);
+        this._panel.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._panel.menu.addAction('Settings', () => this._openSettings());
+        this._panel.menu.addAction('Learned words', () => this._openLearnedWords());
+        Main.panel.addToStatusArea(this.uuid, this._panel);
+    }
+
+    _openSettings(action = null) {
         const app = GioUnix.DesktopAppInfo.new(SETTINGS_APP);
-        if (app?.list_actions().includes('LearnedWords'))
-            app.launch_action('LearnedWords', null);
-        else
-            Main.notify('DelphiScribe', 'Open DelphiScribe Settings to manage learned words.');
+        const context = global.create_app_launch_context(global.get_current_time(), -1);
+        try {
+            if (!app)
+                throw new Error('DelphiScribe Settings isn’t installed in the app menu.');
+            if (action && app.list_actions().includes(action))
+                app.launch_action(action, context);
+            else
+                app.launch([], context);
+        } catch (error) {
+            Main.notify('DelphiScribe', error.message);
+        }
     }
 
     _grab(key, notifyRelease = false) {
@@ -202,7 +254,7 @@ export default class DelphiScribe extends Extension {
         global.display.ungrab_accelerator(action);
     }
 
-    async _press() {
+    async _press(toggle) {
         const window = global.display.focus_window;
         if (!window || !this._owner || this._session || Main.sessionMode.isLocked || Main.overview.visible)
             return;
@@ -211,7 +263,7 @@ export default class DelphiScribe extends Extension {
         const tracked = this._tracker.get_window_app(window)?.get_id();
         const app = tracked && !tracked.startsWith('window:') ? tracked : wmClass || instance || '';
         const session = {
-            window, app, pid: Math.max(0, window.get_pid()), owner: this._owner, token: null,
+            window, app, pid: Math.max(0, window.get_pid()), owner: this._owner, token: null, toggle,
             released: false, levelTimer: 0, nextPoll: 0, nextRequest: null, delivery: Promise.resolve(),
             precedingPaste: '', targetChanged: false, pasteSuppressed: false,
             terminal: isTerminal(app, wmClass, instance),
@@ -257,7 +309,7 @@ export default class DelphiScribe extends Extension {
 
     _pollNext(session) {
         const now = GLib.get_monotonic_time();
-        if (!this._streaming || session.nextDisabled || session.nextRequest || session.released ||
+        if ((!session.toggle && !this._streaming) || session.nextDisabled || session.nextRequest || session.released ||
             session.targetChanged || session.pasteSuppressed || now < session.nextPoll)
             return;
         session.nextPoll = now + NEXT_INTERVAL_US;
@@ -502,6 +554,8 @@ export default class DelphiScribe extends Extension {
     _didInsert(session, text) {
         this._lastPasteTime = GLib.get_monotonic_time();
         session.precedingPaste = text;
+        if (!session.released && this._sameTarget(session))
+            this._overlay.transcript(text);
     }
 
     _restoreClipboard() {

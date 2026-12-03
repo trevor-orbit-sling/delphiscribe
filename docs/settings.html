@@ -368,7 +368,7 @@
           <h2 class="topic-heading" id="live" tabindex="-1">Live English</h2>
           <p>Use Live English to insert stable words while you keep speaking. On release, DelphiScribe writes the remaining words. Parakeet Unified English adds punctuation, and DelphiScribe applies your learned spellings. This mode skips the cleanup pass.</p>
           <ol>
-            <li>Run <code>delphiscribe install-live-model</code> from a Linux package, or <code>./scripts/install-live-model</code> from the source checkout. Dictation itself runs locally.</li>
+            <li>Open <strong>Models</strong> in Settings and download <strong>Live English</strong>. Dictation runs locally after download.</li>
             <li>In <strong>General settings</strong>, set <strong>Dictation mode</strong> to <strong>Live English</strong>, save, and restart the daemon.</li>
           </ol>
           <p>You can also start the daemon in live mode from a terminal.</p>
@@ -385,9 +385,11 @@
           <h2 class="topic-heading" id="general" tabindex="-1">General settings</h2>
           <p>Choose how you record and how your words are written. Save changes with <strong>Save changes</strong> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
           <dl class="details">
-            <div><dt>Hold-to-talk shortcut</dt><dd>Pick the key you hold while speaking. Restart the daemon after changing it.</dd></div>
+            <div><dt>Hold-to-talk shortcut</dt><dd>Click the shortcut and press a function key or a combination with Ctrl or Alt. Choose from common keys for Pause and Scroll Lock. Save and restart the daemon.</dd></div>
+            <div><dt>Start/stop shortcut</dt><dd>Choose a second key to press once to start recording and again to stop. Save the change and restart the daemon.</dd></div>
             <div><dt>Microphone</dt><dd>Use the system default or pick a specific input. Choose <strong>Refresh</strong> after reconnecting a microphone.</dd></div>
             <div><dt>Dictation mode</dt><dd>Standard uses pause or release insertion. Live English adds stable words as you speak. Save and restart after changing mode.</dd></div>
+            <div><dt>Language</dt><dd>Choose English, Spanish, French, or Mandarin with Traditional Chinese output. The last three use Standard mode. Taiwan Mandarin uses Qwen3-ASR when installed, with Cohere as the fallback.</dd></div>
             <div><dt>Insert text at natural pauses</dt><dd>In standard mode, add finished phrases as you pause. Turn this off to insert the dictation on release.</dd></div>
             <div><dt>Output style</dt><dd>Standard mode offers Clean for everyday writing, Email for a message layout, and Literal for words with learned spellings. Automatic uses the destination to pick a style.</dd></div>
             <div><dt>Cleanup context</dt><dd>In supported editors, local cleanup can use the last word, nearby text, or up to 3,200 characters around the cursor. Choose Off to skip this context.</dd></div>
@@ -400,7 +402,8 @@
           <p>Choose <strong>System</strong> to follow the desktop’s color preference, or set <strong>Light</strong> or <strong>Dark</strong> for the settings window.</p>
           <dl class="details">
             <div><dt>Recording color</dt><dd>Choose Ice, Mint, Amber, Orchid, or Rainbow. The colored rim marks the receiving window. The trace follows your voice.</dd></div>
-            <div><dt>Particles</dt><dd>Add particles while speaking. When desktop animations are disabled, DelphiScribe uses a steady rim.</dd></div>
+            <div><dt>Expand glow while speaking</dt><dd>Fill a band outside the receiving window as you speak. When desktop animations are disabled, DelphiScribe uses a steady rim.</dd></div>
+            <div><dt>Show words as they’re inserted</dt><dd>See the latest text sent to the focused editor while recording.</dd></div>
           </dl>
         </section>
 
@@ -408,9 +411,9 @@
           <h2 class="topic-heading" id="words" tabindex="-1">Learned words</h2>
           <p>Press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> in GNOME to open Learned words, or run <code>delphiscribe settings --words</code>.</p>
           <ol>
-            <li>Enter the <strong>Preferred spelling</strong>, such as <code>DelphiScribe</code>.</li>
-            <li>If it’s often transcribed another way, add that form under <strong>Heard as</strong>, such as <code>delphi scribe</code>.</li>
-            <li>Choose <strong>Add word</strong>, then save. Use <strong>Edit</strong> or <strong>Remove</strong> to maintain the list.</li>
+            <li>Type a word or phrase as you want it written, such as <code>DelphiScribe</code>.</li>
+            <li>Press <kbd>Enter</kbd> or choose <strong>Add word</strong> to add it to the list.</li>
+            <li>Choose <strong>Save changes</strong> or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>. Select a saved word to edit it.</li>
           </ol>
           <p>Enable suggestions to review words from cleaned dictation on this device before adding them to the list.</p>
         </section>

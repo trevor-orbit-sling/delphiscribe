@@ -3,6 +3,7 @@ mod doctor;
 mod gui;
 mod learned;
 mod live;
+mod model_store;
 mod models;
 mod profile;
 mod recovery;
@@ -10,15 +11,15 @@ mod service;
 mod settings;
 mod sounds;
 mod surrounding;
+mod tray;
 mod vocabulary;
 
 use std::{
-    env,
     io::{self, Read, Write},
     path::PathBuf,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -27,7 +28,7 @@ use crate::{
     profile::{BrowserContext, BrowserMessage, Profile},
     recovery::Recovery,
     service::{DictationService, NAME, PATH},
-    settings::Settings,
+    settings::{DictationLanguage, Settings},
     vocabulary::Vocabulary,
 };
 
@@ -38,6 +39,9 @@ struct Cli {
     asr_model: Option<PathBuf>,
     #[arg(long, global = true, env = "DELPHISCRIBE_CLEANUP")]
     cleanup_model: Option<PathBuf>,
+    /// Override the saved dictation language.
+    #[arg(long, global = true, value_enum)]
+    language: Option<DictationLanguage>,
     #[arg(
         long,
         global = true,
@@ -77,6 +81,8 @@ enum Action {
         #[arg(long)]
         words: bool,
     },
+    /// Show a settings launcher in the KDE Plasma system tray.
+    Tray,
     /// Check desktop, audio and dictation service availability.
     Doctor,
     /// Process a 16 kHz mono PCM16 WAV.
@@ -101,38 +107,48 @@ enum Action {
 }
 
 impl Cli {
-    fn models(&self, live: bool) -> Result<ModelConfig> {
-        let home = env::var_os("HOME").context("HOME is not set")?;
-        let data = env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(home).join(".local/share"));
-        let own = data.join("delphiscribe/models");
-        let asr_name = if live {
-            "parakeet-unified-en-0.6b-Q4_K_M.gguf"
+    fn models(&self, live: bool, language: DictationLanguage) -> Result<ModelConfig> {
+        ensure!(
+            !live || language == DictationLanguage::English,
+            "Live English requires English. Use Standard for other languages"
+        );
+        let own = model_store::directory()?;
+        let asr_model = if live {
+            model_store::LIVE
+        } else if language == DictationLanguage::TaiwanMandarin
+            && own.join(model_store::TAIWAN.filename).is_file()
+        {
+            model_store::TAIWAN
         } else {
-            "cohere-transcribe-03-2026-Q4_K_M.gguf"
+            model_store::STANDARD
         };
-        let asr = self.asr_model.clone().unwrap_or_else(|| own.join(asr_name));
-        let cleanup = (!live && !self.no_cleanup).then(|| {
-            self.cleanup_model
-                .clone()
-                .unwrap_or_else(|| own.join("s1-mini-q4_k_m.gguf"))
-        });
+        let asr = self
+            .asr_model
+            .clone()
+            .unwrap_or_else(|| own.join(asr_model.filename));
+        let cleanup = if live || self.no_cleanup || language != DictationLanguage::English {
+            None
+        } else {
+            self.cleanup_model.clone().or_else(|| {
+                let path = own.join(model_store::CLEANUP.filename);
+                path.is_file().then_some(path)
+            })
+        };
         if live {
             ensure!(
                 asr.is_file(),
-                "Live English model missing. Run ./scripts/install-live-model or pass --asr-model"
+                "Live English model missing. Download it in DelphiScribe → Models or pass --asr-model"
             );
         } else {
             ensure!(
                 asr.is_file(),
-                "Cohere GGUF not found. Pass --asr-model or see README.md"
+                "Standard model missing. Download it in DelphiScribe → Models or pass --asr-model"
             );
         }
         if let Some(model) = &cleanup {
             ensure!(
                 model.is_file(),
-                "S1-mini GGUF not found. Pass --cleanup-model, or --no-cleanup for literal output"
+                "Cleanup model missing. See DelphiScribe → Models, pass --cleanup-model, or use --no-cleanup"
             );
         }
         Ok(ModelConfig {
@@ -140,6 +156,7 @@ impl Cli {
             cleanup,
             cpu: self.cpu,
             live,
+            language,
             native: self.runtime.join("transcribe"),
             llama: self.runtime.join("llama/llama-server"),
         })
@@ -158,8 +175,10 @@ async fn main() -> Result<()> {
             save_last,
         } => {
             let settings = Settings::load()?;
-            let live = *live || (!phrase && settings.live_english);
-            let config = cli.models(live)?;
+            let language = cli.language.unwrap_or(settings.language);
+            let live = *live
+                || (!phrase && settings.live_english && language == DictationLanguage::English);
+            let config = cli.models(live, language)?;
             let recovery = save_last.then(Recovery::new).transpose()?;
             let hotkey = hotkey.clone().unwrap_or_else(|| settings.hotkey.clone());
             let engine = tokio::task::spawn_blocking(move || Engine::load(&config)).await??;
@@ -188,18 +207,20 @@ async fn main() -> Result<()> {
             }
         }
         Action::Settings { words } => gui::run(*words)?,
+        Action::Tray => tray::run().await?,
         Action::Doctor => doctor::run().await,
         Action::Transcribe {
             file,
             profile,
             json,
         } => {
-            let config = cli.models(false)?;
+            let settings = Settings::load()?;
+            let config = cli.models(false, cli.language.unwrap_or(settings.language))?;
             let file = file.clone();
             let profile = *profile;
             let result = tokio::task::spawn_blocking(move || -> Result<_> {
                 let samples = audio::load_wav(&file)?;
-                let vocabulary = Vocabulary::new(&Settings::load()?.custom_words)?;
+                let vocabulary = Vocabulary::new(&settings.custom_words)?;
                 let mut engine = Engine::load(&config)?;
                 eprintln!("Transcription backend: {}", engine.backend);
                 engine.run(&samples, profile, &vocabulary, None)

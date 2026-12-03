@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Score local DelphiScribe dictation against labeled WAVs or smoke fixtures."""
+
+import argparse
+import json
+import re
+import subprocess
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORDS = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
+
+
+def normalize(text):
+    return unicodedata.normalize("NFC", text).casefold().replace("’", "'")
+
+
+def units(text, metric):
+    text = normalize(text)
+    if metric == "wer":
+        return WORDS.findall(text)
+    if metric == "cer":
+        return [char for char in text if char.isalnum()]
+    raise ValueError(f"Unknown metric {metric!r}")
+
+
+def distance(reference, actual):
+    previous = list(range(len(actual) + 1))
+    for row, expected in enumerate(reference, 1):
+        current = [row]
+        for column, observed in enumerate(actual, 1):
+            current.append(
+                min(
+                    previous[column] + 1,
+                    current[column - 1] + 1,
+                    previous[column - 1] + (expected != observed),
+                )
+            )
+        previous = current
+    return previous[-1]
+
+
+def checked(command, *, input_text=None):
+    result = subprocess.run(
+        command, input=input_text, capture_output=True, encoding="utf-8", timeout=180
+    )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise RuntimeError(detail[-1] if detail else f"Command exited {result.returncode}")
+    return result.stdout
+
+
+def audio_for(case, manifest, work):
+    if "audio" in case:
+        return manifest.parent / case["audio"]
+    generated = work / "generated.wav"
+    pcm = work / "sample.wav"
+    checked(
+        ["espeak-ng", "-v", case["voice"], "-s", "146", "-w", generated, "--stdin"],
+        input_text=case.get("spoken", case["reference"]),
+    )
+    checked(["sox", generated, "-r", "16000", "-c", "1", "-b", "16", pcm, "vol", "0.85"])
+    return pcm
+
+
+def run_case(case, settings, work):
+    metric = case.get("metric", "wer")
+    expected = units(case["reference"], metric)
+    if not expected:
+        raise ValueError("Reference must contain at least one scoring unit")
+    pcm = audio_for(case, settings.manifest, work)
+    command = [settings.binary, "--language", case["language"]]
+    if settings.cpu:
+        command.append("--cpu")
+    command.extend(["transcribe", pcm, "--profile", case.get("profile", "literal"), "--json"])
+    started = time.monotonic()
+    result = json.loads(checked(command))
+    total_ms = round((time.monotonic() - started) * 1_000)
+    actual = result["text"]
+    error = distance(expected, units(actual, metric)) / len(expected)
+    failures = []
+    limit = case.get("max_error", 1)
+    if error > limit:
+        failures.append(f"{metric.upper()} exceeds {limit:.0%}")
+    if "max_total_ms" in case and total_ms > case["max_total_ms"]:
+        failures.append(f"Total CLI time exceeds {case['max_total_ms']} ms")
+    for term in case.get("must_include", []):
+        if normalize(term) not in normalize(actual):
+            failures.append(f"Missing {term!r}")
+    for term in case.get("must_not_include", []):
+        if normalize(term) in normalize(actual):
+            failures.append(f"Unexpected {term!r}")
+    return {
+        "id": case["id"],
+        "language": case["language"],
+        "metric": metric,
+        "error_rate": error,
+        "total_ms": total_ms,
+        "asr_ms": result["asr_ms"],
+        "cleanup_ms": result["cleanup_ms"],
+        "cleanup_fallback": result["cleanup_fallback"],
+        "text": actual,
+        "failures": failures,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", type=Path, default=ROOT / "evals/scenarios.json")
+    parser.add_argument("--binary", type=Path, default=ROOT / "scripts/delphiscribe")
+    parser.add_argument("--case", action="append", help="Run one case. Repeat to run several.")
+    parser.add_argument("--cpu", action="store_true", help="Use CPU inference.")
+    parser.add_argument("--json", action="store_true", help="Emit a JSON report.")
+    settings = parser.parse_args()
+    settings.binary = settings.binary.resolve()
+    try:
+        cases = json.loads(settings.manifest.read_text(encoding="utf-8"))
+        if not isinstance(cases, list) or not cases:
+            raise ValueError("The manifest must contain a nonempty list of cases")
+        ids = {case["id"] for case in cases}
+        if len(ids) != len(cases):
+            raise ValueError("Case IDs must be unique")
+        if settings.case and set(settings.case) - ids:
+            raise ValueError(f"Unknown case IDs: {', '.join(sorted(set(settings.case) - ids))}")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        parser.error(str(error))
+    selected = [case for case in cases if not settings.case or case["id"] in settings.case]
+    reports = []
+    with tempfile.TemporaryDirectory(prefix="delphiscribe-eval-") as directory:
+        for case in selected:
+            try:
+                report = run_case(case, settings, Path(directory))
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired) as error:
+                report = {"id": case["id"], "failures": [str(error)]}
+            reports.append(report)
+            if not settings.json:
+                status = "FAIL" if report["failures"] else "PASS"
+                scores = ""
+                if "error_rate" in report:
+                    scores = (
+                        f" {report['metric'].upper()} {report['error_rate']:.1%}"
+                        f" · ASR {report['asr_ms']} ms · CLI {report['total_ms']} ms"
+                    )
+                print(f"{status} {report['id']}{scores}")
+                for problem in report["failures"]:
+                    print(f"  {problem}")
+                if "text" in report:
+                    print(f"  {report['text']}")
+    if settings.json:
+        print(json.dumps(reports, ensure_ascii=False, indent=2))
+    return int(any(report["failures"] for report in reports))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

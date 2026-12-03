@@ -17,7 +17,7 @@ The native window outline appears during capture and final decoding. It keeps th
 
 ## Run a packaged build
 
-Extract the ZIP and open **DelphiScribe.exe**. The app runs in the notification area. Put [Parakeet Unified English Q4_K_M](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/blob/843b1b1/parakeet-unified-en-0.6b-Q4_K_M.gguf) at `%LOCALAPPDATA%\DelphiScribe\models\parakeet-unified-en-0.6b-Q4_K_M.gguf` or select it from **Choose local model**. Once the tray shows **Ready**, hold **F8** to dictate. Press **Escape** to cancel. Use **Copy last transcript** for text that could not be inserted. Transcript recovery lives in memory, and copied text uses the system clipboard.
+Extract the ZIP and open **DelphiScribe.exe**. Right-click the DelphiScribe delta in the taskbar notification area to open its menu. Windows may place it under **Show hidden icons**. Put [Parakeet Unified English Q4_K_M](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/blob/843b1b1/parakeet-unified-en-0.6b-Q4_K_M.gguf) at `%LOCALAPPDATA%\DelphiScribe\models\parakeet-unified-en-0.6b-Q4_K_M.gguf` or select it from **Choose local model**. Once the tray shows **Ready**, hold **F8** to dictate. Press **Escape** to cancel. Use **Copy last transcript** for text that could not be inserted. Transcript recovery lives in memory, and copied text uses the system clipboard.
 
 Windows 10 and 11 x64 are build targets. Windows can block input to applications running at a higher integrity level. The focus check verifies foreground window, process and the native focused control when Windows exposes it. Browser tabs that share a native control can be indistinguishable. Keep the intended tab active while dictating.
 

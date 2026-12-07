@@ -7,14 +7,14 @@ use std::{
     },
 };
 
-use eframe::egui::{self, Align, Button, Layout, RichText, Ui};
+use eframe::egui::{self, Align, Button, Layout, Ui};
 
 use crate::{
     model_store::{self, CATALOG, Progress, Status},
     settings::Settings,
 };
 
-use super::{divider, help, section};
+use super::{card, divider, group, group_header, heavy, help};
 
 type Checks = [Result<Status, String>; CATALOG.len()];
 
@@ -165,38 +165,29 @@ impl ModelPage {
         }
         let selected = model_store::dictation_model(&dir, saved.live_english, saved.language);
         let idle = self.checking.is_none() && self.job.is_none();
-        help(
-            ui,
-            "Downloads use the internet. Dictation runs on this device.",
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(idle, Button::new("Check installed models"))
+        let check = group_header(ui, "Speech models", None, |ui| {
+            ui.add_enabled(idle, Button::new("Check installed models"))
                 .clicked()
-            {
-                self.check(dir.clone(), ui.ctx());
-            }
-            ui.hyperlink_to(
-                "App releases ↗",
-                "https://github.com/trevor-orbit-sling/delphiscribe/releases",
-            )
-            .on_hover_text(format!(
-                "Installed app version {}",
-                env!("CARGO_PKG_VERSION")
-            ));
         });
-        let mut action = None;
-        for (index, model) in CATALOG.into_iter().enumerate() {
-            divider(ui);
-            let row_action = ui
-                .push_id(model.filename, |ui| {
-                    self.model_row(ui, index, selected.filename == model.filename)
-                })
-                .inner;
-            if let Some(row_action) = row_action {
-                action = Some((index, row_action));
-            }
+        if check {
+            self.check(dir.clone(), ui.ctx());
         }
+        let mut action = None;
+        card(ui, |ui| {
+            for (index, model) in CATALOG.into_iter().enumerate() {
+                if index > 0 {
+                    divider(ui);
+                }
+                let row_action = ui
+                    .push_id(model.filename, |ui| {
+                        self.model_row(ui, index, selected.filename == model.filename)
+                    })
+                    .inner;
+                if let Some(row_action) = row_action {
+                    action = Some((index, row_action));
+                }
+            }
+        });
         match action {
             Some((index, Action::Download { update })) => {
                 self.download(dir.clone(), index, update, ui.ctx())
@@ -205,12 +196,25 @@ impl ModelPage {
             None => (),
         }
 
-        divider(ui);
-        section(ui, "Model folder");
-        ui.label(dir.display().to_string());
-        if ui.button("Copy folder path").clicked() {
-            ui.ctx().copy_text(dir.to_string_lossy().into_owned());
-        }
+        group(ui, "Model folder", |ui| {
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(dir.display().to_string()).wrap());
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy folder path").clicked() {
+                    ui.ctx().copy_text(dir.to_string_lossy().into_owned());
+                }
+                ui.hyperlink_to(
+                    "App releases ↗",
+                    "https://github.com/trevor-orbit-sling/delphiscribe/releases",
+                )
+                .on_hover_text(format!(
+                    "Installed app version {}",
+                    env!("CARGO_PKG_VERSION")
+                ));
+            });
+            ui.add_space(2.0);
+        });
     }
 
     fn model_row(&self, ui: &mut Ui, index: usize, selected: bool) -> Option<Action> {
@@ -222,7 +226,7 @@ impl ModelPage {
         let size = model.download.map(|file| readable_size(file.bytes));
         let mut action = None;
         ui.horizontal(|ui| {
-            let title = ui.label(RichText::new(model.title).strong());
+            let title = ui.label(heavy(model.title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(download) = download {
                     let cancelling = download.cancel.load(Ordering::Relaxed);
@@ -246,11 +250,13 @@ impl ModelPage {
                 } else {
                     "Remove"
                 };
-                if ui
-                    .add_enabled(idle && removable, Button::new(remove_label))
-                    .labelled_by(title.id)
-                    .on_hover_text("Move this file to Trash.")
-                    .clicked()
+                // Show only the actions this file can take, so no row carries a dead button.
+                if (removable || job.is_some())
+                    && ui
+                        .add_enabled(idle && removable, Button::new(remove_label))
+                        .labelled_by(title.id)
+                        .on_hover_text("Move this file to Trash.")
+                        .clicked()
                 {
                     action = Some(Action::Remove);
                 }
@@ -262,15 +268,16 @@ impl ModelPage {
                 let update = matches!(status, Some(Ok(Status::Local)));
                 let downloadable = update || matches!(status, Some(Ok(Status::Missing)));
                 let download_label = if update { "Update" } else { "Download" };
-                if ui
-                    .add_enabled(idle && downloadable, Button::new(download_label))
-                    .labelled_by(title.id)
-                    .on_hover_text(if update {
-                        "Install the verified version and keep a backup of the existing file."
-                    } else {
-                        "Download the verified model file."
-                    })
-                    .clicked()
+                if downloadable
+                    && ui
+                        .add_enabled(idle, Button::new(download_label))
+                        .labelled_by(title.id)
+                        .on_hover_text(if update {
+                            "Install the verified version and keep a backup of the existing file."
+                        } else {
+                            "Download the verified model file."
+                        })
+                        .clicked()
                 {
                     action = Some(Action::Download { update });
                 }

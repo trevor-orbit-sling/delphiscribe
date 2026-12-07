@@ -2,6 +2,10 @@ const PROFILES = new Map([
     ['https://mail.google.com', 'email'],
     ['https://outlook.office.com', 'email'],
     ['https://outlook.live.com', 'email'],
+    ['https://app.slack.com', 'chat'],
+    ['https://discord.com', 'chat'],
+    ['https://teams.microsoft.com', 'chat'],
+    ['https://teams.live.com', 'chat'],
     ['https://chatgpt.com', 'literal'],
     ['https://claude.ai', 'literal'],
 ]);

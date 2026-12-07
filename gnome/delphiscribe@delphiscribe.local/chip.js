@@ -15,7 +15,7 @@ const TONES = {
     edit: 'background-color: rgba(43, 30, 8, 0.95); color: #ffe7b8; border: 1px solid rgba(244, 185, 66, 0.85);',
     error: 'background-color: rgba(54, 20, 16, 0.95); color: #ffd9cf; border: 1px solid rgba(255, 171, 152, 0.75);',
 };
-const CHIP_STYLE = 'border-radius: 999px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;';
+const CHIP_STYLE = 'border-radius: 14px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;';
 const PANEL_STYLE = 'background-color: rgba(16, 35, 45, 0.97); color: #f2f4ee; border-radius: 14px; ' +
     'border: 1px solid rgba(244, 185, 66, 0.7); padding: 14px 16px; spacing: 8px;';
 const BUTTON_STYLE = 'border-radius: 8px; padding: 5px 12px; font-size: 12.5px; ' +
@@ -54,8 +54,11 @@ export class Chip {
             name: 'delphiscribe-chip', reactive: false, can_focus: false, visible: false,
             style: CHIP_STYLE + TONES.ok,
         });
-        this._label.clutter_text.set_single_line_mode(true);
-        this._label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        // Wrap rather than cut a message off; the copy is short enough for two lines.
+        this._label.clutter_text.set_single_line_mode(false);
+        this._label.clutter_text.line_wrap = true;
+        this._label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this._label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
         Main.layoutManager.addChrome(this._label, {trackFullscreen: false});
         this._timer = 0;
         this._window = null;
@@ -144,7 +147,7 @@ export class Chip {
             return;
         const frame = this._window.get_frame_rect();
         const [, naturalWidth] = this._label.get_preferred_width(-1);
-        const width = Math.min(naturalWidth, 520, Math.max(160, frame.width - 40));
+        const width = Math.min(naturalWidth, 440, Math.max(160, frame.width - 40));
         const [, height] = this._label.get_preferred_height(width);
         this._label.set_size(width, height);
         const {x, y} = chipPlacement({

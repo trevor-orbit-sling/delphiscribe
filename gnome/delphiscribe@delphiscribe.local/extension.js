@@ -15,6 +15,10 @@ import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnom
 
 import {Chip, Preview, copyText} from './chip.js';
 import {editingLabel, graphemeCount, insertedTip} from './editing.js';
+import {
+    MESSAGES, PRIMARY_POLL_MS, PRIMARY_SETTLE_MS, PRIMARY_TIMEOUT_MS, fallbackPlan, lastSelectionMatches,
+    lastTarget, selectionStillValid,
+} from './fallback.js';
 import {KeyGesture, keyLabel} from './hotkeys.js';
 import {Overlay} from './overlay.js';
 import {afterRelease, returnDeadline, waitForTarget} from './timing.js';
@@ -120,6 +124,11 @@ export default class DelphiScribe extends Extension {
         this._peripheral = 0;
         // What the last dictation inserted and where, so the edit key can find it.
         this._lastInsertion = null;
+        // Every focus change, and every primary selection change with the
+        // window focused at the time, for editing apps that share no text.
+        this._focusRevision = 0;
+        this._primaryGeneration = 0;
+        this._primary = null;
         this._learnedWords = 0;
         this._copyShortcut = 0;
         this._escape = 0;
@@ -147,6 +156,7 @@ export default class DelphiScribe extends Extension {
                     this._keyUp(action);
             })],
             [global.display, global.display.connect('notify::focus-window', () => {
+                this._focusRevision++;
                 const session = this._session;
                 const focused = global.display.focus_window;
                 if (session) {
@@ -158,8 +168,15 @@ export default class DelphiScribe extends Extension {
                 }
             })],
             [selection, selection.connect('owner-changed', (_selection, selectionType) => {
-                if (selectionType === Meta.SelectionType.SELECTION_CLIPBOARD)
+                if (selectionType === Meta.SelectionType.SELECTION_CLIPBOARD) {
                     this._clipboardGeneration++;
+                } else if (selectionType === Meta.SelectionType.SELECTION_PRIMARY) {
+                    this._primaryGeneration++;
+                    this._primary = {
+                        window: global.display.focus_window, focusRevision: this._focusRevision,
+                        generation: this._primaryGeneration,
+                    };
+                }
             })],
             [Main.sessionMode, Main.sessionMode.connect('updated', () => {
                 if (Main.sessionMode.isLocked)
@@ -477,22 +494,139 @@ export default class DelphiScribe extends Extension {
                     await call(session.owner, 'Cancel', '(t)', [token]).catch(() => {});
                 return;
             }
-            if (!token) {
-                this._clear();
-                this._chip.show(window, problem || 'Nothing to edit.', {tone: 'error'});
+            if (!token && kind === 'unreadable') {
+                await this._fallbackEdit(session, problem);
                 return;
             }
-            Object.assign(session, {token, kind, words});
-            this._chip.show(window, editingLabel(kind, words), {tone: 'edit', persistent: true});
-            if (session.released)
-                this._finishEdit(session);
-            else
-                this._startLevels(session);
+            if (!token) {
+                this._clear();
+                this._chip.show(window, problem || MESSAGES.nothing, {tone: 'error'});
+                return;
+            }
+            this._editStarted(session, token, kind, words);
         } catch (error) {
             this._failEdit(session, unknownMethod(error)
                 ? 'Update the DelphiScribe service to edit by voice.'
                 : 'Couldn’t start editing.', error);
         }
+    }
+
+    _editStarted(session, token, kind, words) {
+        Object.assign(session, {token, kind, words});
+        this._chip.show(session.window, editingLabel(kind, words), {tone: 'edit', persistent: true});
+        if (session.released)
+            this._finishEdit(session);
+        else
+            this._startLevels(session);
+    }
+
+    /**
+     * The app shares no field text. Use the primary selection: the user's
+     * selection, or the last dictation selected with Shift+Left and confirmed
+     * to be exactly that text. The clipboard is never touched.
+     */
+    async _fallbackEdit(session, problem) {
+        const {window} = session;
+        const plan = fallbackPlan({
+            primary: this._primary, last: this._lastInsertion,
+            now: {window, focusRevision: this._focusRevision},
+        });
+        const fail = message => {
+            if (this._session !== session)
+                return;
+            this._clear();
+            this._chip.show(window, message, {tone: 'error'});
+        };
+        if (!plan) {
+            fail(problem || MESSAGES.unreadable);
+            return;
+        }
+        let text;
+        if (plan === 'selection') {
+            text = await this._readPrimary();
+            if (this._session !== session)
+                return;
+            if (!text?.trim()) {
+                fail(MESSAGES.noSelection);
+                return;
+            }
+        } else {
+            const inserted = this._lastInsertion.text;
+            const before = this._primaryGeneration;
+            if (!this._sameTarget(session) || !this._selectBackwards(graphemeCount(lastTarget(inserted)))) {
+                fail(MESSAGES.unreadable);
+                return;
+            }
+            session.madeSelection = true;
+            text = await this._waitForPrimary(before);
+            if (this._session !== session)
+                return;
+            if (!lastSelectionMatches({
+                inserted, primaryText: text, generationBefore: before, generationAfter: this._primaryGeneration,
+            })) {
+                fail(text === null ? MESSAGES.unreadable : MESSAGES.nothing);
+                return;
+            }
+        }
+        session.fallback = {window, focusRevision: this._focusRevision, text};
+        try {
+            const [token, kind, words, refused] = await call(session.owner, 'StartEditText', '(stuss)',
+                [session.app, windowId(window), session.pid, plan, text], 2000);
+            if (this._session !== session) {
+                if (token)
+                    await call(session.owner, 'Cancel', '(t)', [token]).catch(() => {});
+                return;
+            }
+            if (!token) {
+                fail(refused || MESSAGES.nothing);
+                return;
+            }
+            console.log(`delphiscribe: editing the ${plan} from the primary selection`);
+            this._editStarted(session, token, kind, words);
+        } catch (error) {
+            this._failEdit(session, unknownMethod(error)
+                ? 'Update the DelphiScribe service to edit by voice.'
+                : 'Couldn’t start editing.', error);
+        }
+    }
+
+    /** The primary selection as text, or null when unsupported, empty or slow. */
+    _readPrimary() {
+        const formats = global.display.get_selection().get_mimetypes(Meta.SelectionType.SELECTION_PRIMARY) ?? [];
+        if (!formats.some(format => format.split(';', 1)[0] === 'text/plain' || TEXT_FORMATS.has(format)))
+            return Promise.resolve(null);
+        return new Promise(resolve => {
+            let done = false;
+            const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, PRIMARY_TIMEOUT_MS, () => {
+                done = true;
+                resolve(null);
+                return GLib.SOURCE_REMOVE;
+            });
+            St.Clipboard.get_default().get_text(St.ClipboardType.PRIMARY, (_clipboard, text) => {
+                if (done)
+                    return;
+                done = true;
+                GLib.Source.remove(timer);
+                resolve(text ?? null);
+            });
+        });
+    }
+
+    /** Wait for the app to publish a new primary selection, then read it. */
+    async _waitForPrimary(before) {
+        for (let waited = 0; waited < PRIMARY_SETTLE_MS && this._primaryGeneration === before;
+            waited += PRIMARY_POLL_MS)
+            await delay(PRIMARY_POLL_MS);
+        return this._primaryGeneration === before ? null : this._readPrimary();
+    }
+
+    /** The primary-selection target is still exactly what is selected. */
+    async _fallbackStillSelected(session) {
+        const primaryText = await this._readPrimary();
+        return this._session === session && selectionStillValid({
+            target: session.fallback, primaryText, window: global.display.focus_window,
+            focusRevision: this._focusRevision,
+        });
     }
 
     async _finishEdit(session) {
@@ -592,7 +726,9 @@ export default class DelphiScribe extends Extension {
         preview.busy('Checking the text…');
         const verify = stage => call(session.owner, 'VerifyEdit', '(tts)',
             [session.token, windowId(session.window), stage], 1500).then(([ok]) => ok).catch(() => false);
-        const unchanged = await verify('target');
+        const unchanged = session.fallback
+            ? await this._fallbackStillSelected(session)
+            : await verify('target');
         if (this._preview !== preview || this._session !== session)
             return;
         if (!unchanged) {
@@ -612,7 +748,7 @@ export default class DelphiScribe extends Extension {
             return;
         }
         const steps = graphemeCount(session.result.original);
-        if (session.kind === 'last' && !this._selectBackwards(steps)) {
+        if (session.kind === 'last' && !session.fallback && !this._selectBackwards(steps)) {
             this._offerEditCopy(session, 'The text to replace couldn’t be selected, so nothing was changed.');
             this._clear();
             return;
@@ -622,13 +758,15 @@ export default class DelphiScribe extends Extension {
             await delay(attempt ? 80 : 30);
             if (this._session !== session)
                 return;
-            selected = this._sameTarget(session) && await verify('selected');
+            selected = this._sameTarget(session) &&
+                (session.fallback ? await this._fallbackStillSelected(session) : await verify('selected'));
         }
         if (this._session !== session)
             return;
         if (!selected) {
-            if (session.kind === 'last')
+            if (session.kind === 'last' || session.madeSelection)
                 this._collapseSelection();
+            session.madeSelection = false;
             this._offerEditCopy(session, 'The text to replace couldn’t be selected safely, so nothing was changed.');
             this._clear();
             return;
@@ -646,7 +784,8 @@ export default class DelphiScribe extends Extension {
             this._offerEditCopy(session, `${session.recoveryReason} The original text is still selected.`);
         } else {
             call(session.owner, 'EditApplied', '(t)', [session.token], 2000).catch(() => {});
-            this._lastInsertion = {window: session.window, text: session.result.rewritten};
+            session.madeSelection = false;
+            this._recordInsertion(session.window, session.result.rewritten);
             this._chip.show(session.window, '✓ Replaced · Undo Ctrl+Z', {tone: 'ok'});
         }
         this._clear();
@@ -657,7 +796,7 @@ export default class DelphiScribe extends Extension {
         const text = session.result?.rewritten?.trim();
         if (!text)
             return;
-        this._chip.show(session.window, 'Not replaced · Copy the rewrite from the notification', {tone: 'error'});
+        this._chip.show(session.window, MESSAGES.notReplaced, {tone: 'error'});
         this._copyNotice('Rewrite ready to copy', reason, text, 'Copy rewrite');
     }
 
@@ -766,11 +905,10 @@ export default class DelphiScribe extends Extension {
             if (this._session === session) {
                 if (session.recoveryReason) {
                     if (await this._notifyRecovery(session) && !session.closedTarget) {
-                        this._chip.show(session.window, 'Not inserted · Copy it from the notification',
-                            {tone: 'error'});
+                        this._chip.show(session.window, MESSAGES.notInserted, {tone: 'error'});
                     }
                 } else if (session.inserted) {
-                    this._lastInsertion = {window: session.window, text: session.inserted};
+                    this._recordInsertion(session.window, session.inserted);
                     await this._showTip(session);
                 }
                 await this._updateContextStatus(session);
@@ -902,6 +1040,10 @@ export default class DelphiScribe extends Extension {
         if (!await this._waitForTarget(session))
             return false;
         const revision = session.focusRevision;
+        if (session.fallback) {
+            const selected = await this._fallbackStillSelected(session);
+            return selected && revision === session.focusRevision && this._sameTarget(session);
+        }
         if (session.edit) {
             // Exactly the edit target must still be selected in the same field.
             const [selected] = await call(session.owner, 'VerifyEdit', '(tts)',
@@ -1113,8 +1255,23 @@ export default class DelphiScribe extends Extension {
             call(session.owner, 'Cancel', '(t)', [session.token]).catch(() => {});
     }
 
+    _recordInsertion(window, text) {
+        this._lastInsertion = {
+            window, text, focusRevision: this._focusRevision, primaryGeneration: this._primaryGeneration,
+        };
+    }
+
     _clear() {
         const session = this._session;
+        // A selection made for an edit that was not applied goes back to a caret.
+        if (session.madeSelection && !session.closedTarget) {
+            session.madeSelection = false;
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+                if (!this._session && global.display.focus_window === session.window && Main.modalCount === 0)
+                    this._collapseSelection();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         this._stopLevels(session);
         session.window.disconnect(session.closed);
         this._session = null;

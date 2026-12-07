@@ -356,9 +356,11 @@
         <ul>
           <li><a href="#start">Start dictating</a></li>
           <li><a href="#live">Live English</a></li>
-          <li><a href="#general">General settings</a></li>
+          <li><a href="#general">General</a></li>
+          <li><a href="#styles">Writing styles</a></li>
+          <li><a href="#words">Words</a></li>
+          <li><a href="#snippets">Snippets</a></li>
           <li><a href="#appearance">Appearance</a></li>
-          <li><a href="#words">Words &amp; snippets</a></li>
           <li><a href="#recovery">Recovery and setup</a></li>
         </ul>
       </nav>
@@ -369,7 +371,7 @@
           <p>Use Live English to insert stable words while you keep speaking. On release, DelphiScribe writes the remaining words. Parakeet Unified English adds punctuation, and DelphiScribe applies your learned spellings. This mode skips the cleanup pass.</p>
           <ol>
             <li>Open <strong>Models</strong> in Settings and download <strong>Parakeet Unified English</strong>. Dictation runs locally after download.</li>
-            <li>In <strong>General settings</strong>, set <strong>Dictation mode</strong> to <strong>Live English</strong>, save, and restart the daemon.</li>
+            <li>In <strong>General</strong>, set <strong>Dictation mode</strong> to <strong>Live English</strong>, save, and restart the daemon.</li>
           </ol>
           <p>You can also start the daemon in live mode from a terminal.</p>
           <div class="command">
@@ -382,8 +384,8 @@
         </section>
 
         <section class="topic">
-          <h2 class="topic-heading" id="general" tabindex="-1">General settings</h2>
-          <p>Choose how you record and how your words are written. Save changes with <strong>Save changes</strong> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
+          <h2 class="topic-heading" id="general" tabindex="-1">General</h2>
+          <p>Choose how you record. A bar with <strong>Save changes</strong> and <strong>Discard</strong> appears at the bottom of the window when you change a setting. Save with <strong>Save changes</strong> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
           <dl class="details">
             <div><dt>Hold-to-talk shortcut</dt><dd>Click the shortcut and press a function key or a combination with Ctrl or Alt. Choose from common keys for Pause and Scroll Lock. Save and restart the daemon.</dd></div>
             <div><dt>Start/stop shortcut</dt><dd>Choose a second key to press once to start recording and again to stop. Save the change and restart the daemon.</dd></div>
@@ -393,11 +395,41 @@
             <div><dt>Light cleanup for live dictation</dt><dd>Correct simple spoken changes to numbers and times when the current phrase is ready to insert.</dd></div>
             <div><dt>Language</dt><dd>Standard mode uses Wattle for English (Australia) and QuisperX Medium for English (New Zealand) when installed. Cohere Transcribe fills in when a regional model is missing. Standard also supports Spanish, French, and Mandarin (Traditional). Live English supports English and English (Australia).</dd></div>
             <div><dt>Insert text at natural pauses</dt><dd>In standard mode, add finished phrases as you pause. Turn this off to insert the dictation on release.</dd></div>
+            <div><dt>Chime volume</dt><dd>Turn the start and stop chimes on or off, adjust their volume, or choose <strong>Preview</strong> to hear both.</dd></div>
+          </dl>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="styles" tabindex="-1">Writing styles</h2>
+          <p>Choose how DelphiScribe tidies what you say before it types it. These settings apply to Standard dictation in English.</p>
+          <dl class="details">
             <div><dt>Output style</dt><dd>Automatic uses the destination to pick a style. Choose Clean, Email, or Literal to use it everywhere you haven’t set a style by app. In Standard English, Clean and Email remove “um” and “uh” and, when a cleanup model is downloaded in <strong>Models</strong>, also remove filler words, apply spoken corrections such as “two, actually three” or “scratch that”, and format spoken lists. If the model fails or takes too long, the transcript is used. Literal applies learned spellings to the transcript.</dd></div>
             <div><dt>Styles by app</dt><dd>Choose a style for each kind of destination: <strong>Email</strong> (Gmail, Outlook on the web, Thunderbird, Evolution), <strong>Chat</strong> (Slack, Discord, Teams, Telegram, Signal, Element), <strong>AI assistants</strong> (ChatGPT and Claude in Chrome), <strong>Terminals</strong>, <strong>Code editors</strong>, and <strong>Everything else</strong>. A style chosen here wins over Output style. <strong>Automatic</strong> follows Output style when it is set. Otherwise email uses Email, terminals, code editors and AI assistants stay Literal, and everything else uses Clean. Each list shows the style in effect. Websites are recognized with the DelphiScribe Chrome companion. Live English always writes literally.</dd></div>
             <div><dt>Cleanup context</dt><dd>In supported editors, local cleanup can use the last word, nearby text, or up to 3,200 characters around the cursor. Choose Off to skip this context.</dd></div>
-            <div><dt>Chime volume</dt><dd>Turn the start and stop chimes on or off, adjust their volume, or choose <strong>Preview</strong> to hear both.</dd></div>
           </dl>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="words" tabindex="-1">Words</h2>
+          <p>Press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> in GNOME to open Words ready for a new word, or run <code>delphiscribe settings --words</code>. In the window, choose <strong>Add word</strong>.</p>
+          <ol>
+            <li>Type a word or phrase as you want it written, such as <code>DelphiScribe</code>.</li>
+            <li>Press <kbd>Enter</kbd> or choose <strong>Add word</strong> to add it to the list. The field stays open for the next word. Press <kbd>Esc</kbd> to close it.</li>
+            <li>Choose <strong>Save changes</strong> or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</li>
+          </ol>
+          <p>Select a saved word or press <kbd>Enter</kbd> on it to edit it in place. Press <kbd>Delete</kbd> or choose <strong>Remove</strong> to remove it.</p>
+          <p>Enable suggestions to review words from cleaned dictation on this device before adding them to the list.</p>
+        </section>
+
+        <section class="topic">
+          <h2 class="topic-heading" id="snippets" tabindex="-1">Snippets</h2>
+          <p>A snippet inserts saved text when you say its cue, such as <code>sign off</code> for your email sign-off.</p>
+          <ol>
+            <li>Choose <strong>Add snippet</strong>, type the cue in <strong>When I say</strong> and press <kbd>Enter</kbd>.</li>
+            <li>Type the text to insert. It can span several lines.</li>
+            <li>Choose <strong>Add snippet</strong>, then <strong>Save changes</strong>. <kbd>Ctrl</kbd>+<kbd>Enter</kbd> does both.</li>
+          </ol>
+          <p>Say the cue on its own, as a separate phrase or a whole dictation. Capitals and end punctuation don’t matter. A cue inside a longer sentence is written as spoken. DelphiScribe inserts the saved text exactly, without cleanup. In Live English, words that could be the start of a cue wait until they can’t be. Select a snippet or press <kbd>Enter</kbd> on it to edit it in place, press <kbd>Delete</kbd> to remove it, or turn its switch off to keep it without using it.</p>
         </section>
 
         <section class="topic">
@@ -408,24 +440,6 @@
             <div><dt>Indicator color</dt><dd>Choose Ice, Mint, Amber, Orchid, Rainbow, or <strong>Custom</strong> and pick any color. The colored rim marks the receiving window.</dd></div>
             <div><dt>Show words as they’re inserted</dt><dd>See the latest text sent to the focused editor while recording.</dd></div>
           </dl>
-        </section>
-
-        <section class="topic">
-          <h2 class="topic-heading" id="words" tabindex="-1">Words &amp; snippets</h2>
-          <p>Press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> in GNOME to open Words &amp; snippets, or run <code>delphiscribe settings --words</code>.</p>
-          <ol>
-            <li>Type a word or phrase as you want it written, such as <code>DelphiScribe</code>.</li>
-            <li>Press <kbd>Enter</kbd> or choose <strong>Add word</strong> to add it to the list.</li>
-            <li>Choose <strong>Save changes</strong> or press <kbd>Ctrl</kbd>+<kbd>Enter</kbd>. Select a saved word to edit it.</li>
-          </ol>
-          <p>Enable suggestions to review words from cleaned dictation on this device before adding them to the list.</p>
-          <p>A snippet inserts saved text when you say its cue, such as <code>sign off</code> for your email sign-off.</p>
-          <ol>
-            <li>Under <strong>Add a snippet</strong>, type the cue in <strong>When I say</strong> and press <kbd>Enter</kbd>.</li>
-            <li>Type the text to insert. It can span several lines.</li>
-            <li>Choose <strong>Add snippet</strong>, then <strong>Save changes</strong>. <kbd>Ctrl</kbd>+<kbd>Enter</kbd> does both.</li>
-          </ol>
-          <p>Say the cue on its own, as a separate phrase or a whole dictation. Capitals and end punctuation don’t matter. A cue inside a longer sentence is written as spoken. DelphiScribe inserts the saved text exactly, without cleanup. In Live English, words that could be the start of a cue wait until they can’t be. Select a snippet or press <kbd>Enter</kbd> on it to edit it, press <kbd>Delete</kbd> to remove it, or clear its check box to keep it without using it.</p>
         </section>
 
         <section class="topic">

@@ -4,11 +4,14 @@ use std::{
 };
 
 use anyhow::Result;
-use eframe::egui::{Align, Button, Context, Key, Layout, Modifiers, RichText, Ui};
+use eframe::egui::{self, Align, Button, Context, Key, Layout, Modifiers, RichText, Ui};
 
 use crate::history::{CAPACITY, Entry, History};
 
-use super::{divider, help, setting_toggle};
+use super::{
+    card, divider, empty_state, field, group, group_header, help, quiet_label, segmented,
+    toggle_row,
+};
 
 #[derive(Default)]
 pub(super) struct HistoryPage {
@@ -67,89 +70,130 @@ impl HistoryPage {
 
     pub(super) fn show(&mut self, ui: &mut Ui, enabled: &mut bool) {
         self.update(ui.ctx());
-        setting_toggle(ui, "Save dictation history", enabled);
-        help(
-            ui,
-            &format!("Keep the last {CAPACITY} completed dictations on this device as text."),
-        );
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-        }
-        if self.entries.is_empty() && self.error.is_none() {
-            divider(ui);
-            help(
+        group(ui, "Saving", |ui| {
+            toggle_row(
                 ui,
-                if self.checked.is_none() {
-                    "Loading history…"
-                } else if *enabled {
-                    "Completed dictations appear here after you enable history and save changes."
-                } else {
-                    "No saved dictations."
-                },
+                "Save dictation history",
+                Some(&format!(
+                    "Keep the last {CAPACITY} completed dictations on this device as text."
+                )),
+                enabled,
             );
-            return;
-        }
+        });
 
-        divider(ui);
-        let clear = ui
-            .horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.raw, false, "Formatted");
-                ui.selectable_value(&mut self.raw, true, "Raw");
-                ui.add_enabled(self.pending.is_none(), Button::new("Clear history…"))
-            })
-            .inner;
-        self.confirm_clear |= clear.clicked();
-        if self.confirm_clear {
-            ui.add_space(6.0);
-            ui.label("Remove all saved dictations from this device?");
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                if clear.clicked() {
-                    cancel.request_focus();
-                }
-                if cancel.clicked()
-                    || ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
-                {
-                    self.confirm_clear = false;
-                    clear.request_focus();
+        let count = self.entries.len();
+        let idle = self.pending.is_none();
+        let clear = group_header(ui, "Saved dictations", (count > 0).then_some(count), |ui| {
+            (count > 0).then(|| ui.add_enabled(idle, Button::new("Clear history…")))
+        });
+        if let Some(clear) = &clear {
+            self.confirm_clear |= clear.clicked();
+        }
+        card(ui, |ui| {
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if self.entries.is_empty() {
+                if self.error.is_some() {
                     return;
                 }
-                let warning = ui.visuals().error_fg_color;
-                if ui
-                    .add_enabled(
-                        self.pending.is_none(),
-                        Button::new(RichText::new("Clear saved dictations").color(warning)),
-                    )
-                    .clicked()
-                {
-                    self.confirm_clear = false;
-                    self.refresh(ui.ctx(), true);
+                if self.checked.is_none() {
+                    ui.add_space(4.0);
+                    help(ui, "Loading history…");
+                    ui.add_space(4.0);
+                } else if *enabled {
+                    empty_state(
+                        ui,
+                        "No dictations yet",
+                        "Completed dictations appear here after you enable history and save changes.",
+                        None,
+                    );
+                } else {
+                    empty_state(
+                        ui,
+                        "No saved dictations",
+                        "Turn on Save dictation history to keep your recent dictations here.",
+                        None,
+                    );
                 }
+                return;
+            }
+            if let Some(clear) = clear.as_ref().filter(|_| self.confirm_clear) {
+                self.confirm(ui, clear);
+                divider(ui);
+            }
+            field(ui, "Show", None, |ui, width, _| {
+                segmented(
+                    ui,
+                    width,
+                    &mut self.raw,
+                    &[(false, "Formatted"), (true, "Raw")],
+                );
             });
-        }
-
-        for entry in &self.entries {
-            let text = if self.raw {
-                &entry.raw
-            } else {
-                &entry.formatted
-            };
-            divider(ui);
-            ui.horizontal(|ui| {
-                let label = ui.label(age_label(entry.timestamp_ms));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let copy = if self.raw {
-                        "Copy raw text"
-                    } else {
-                        "Copy formatted text"
-                    };
-                    if ui.button(copy).labelled_by(label.id).clicked() {
-                        ui.ctx().copy_text(text.to_owned());
-                    }
+            for entry in &self.entries {
+                let text = if self.raw {
+                    &entry.raw
+                } else {
+                    &entry.formatted
+                };
+                divider(ui);
+                ui.horizontal(|ui| {
+                    let label = quiet_label(ui, &age_label(entry.timestamp_ms));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().interact_size.y = 26.0;
+                        let copy = if self.raw {
+                            "Copy raw text"
+                        } else {
+                            "Copy formatted text"
+                        };
+                        let button = ui
+                            .add(Button::new(RichText::new("Copy").small()))
+                            .labelled_by(label.id)
+                            .on_hover_text(copy);
+                        button.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, copy)
+                        });
+                        if button.clicked() {
+                            ui.ctx().copy_text(text.to_owned());
+                        }
+                    });
                 });
-            });
-            ui.label(text);
-        }
+                ui.add(egui::Label::new(text).wrap());
+                ui.add_space(2.0);
+            }
+        });
+    }
+
+    /// Asks before clearing. Escape and Cancel hand focus back to the button.
+    fn confirm(&mut self, ui: &mut Ui, clear: &egui::Response) {
+        ui.add_space(2.0);
+        ui.label("Remove all saved dictations from this device?");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let cancel = ui.button("Cancel");
+            if clear.clicked() {
+                cancel.request_focus();
+            }
+            if cancel.clicked()
+                || ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                self.confirm_clear = false;
+                clear.request_focus();
+                return;
+            }
+            let warning = ui.visuals().error_fg_color;
+            if ui
+                .add_enabled(
+                    self.pending.is_none(),
+                    Button::new(RichText::new("Clear saved dictations").color(warning)),
+                )
+                .clicked()
+            {
+                self.confirm_clear = false;
+                self.refresh(ui.ctx(), true);
+            }
+        });
+        ui.add_space(2.0);
     }
 }
 

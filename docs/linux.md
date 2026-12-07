@@ -12,7 +12,7 @@ GNOME Wayland has the DelphiScribe adapter for hold-to-talk, target checks, text
 
 If the diagnostic reports an older version of the extension in memory, reload the extension or sign out and back in to start using the installed version.
 
-After saving shortcut changes, check the status below the shortcut controls in General settings or run `delphiscribe doctor`. Both compare the saved shortcuts with the values reported by the running daemon. Restart dictation if the saved values differ. A daemon started with `serve --hotkey` uses that override for hold-to-talk.
+After saving shortcut changes, check the status below the shortcut controls on the General page of Settings or run `delphiscribe doctor`. Both compare the saved shortcuts with the values reported by the running daemon. Restart dictation if the saved values differ. A daemon started with `serve --hotkey` uses that override for hold-to-talk.
 
 On KDE Plasma, open **DelphiScribe Tray** from the launcher or run `delphiscribe tray`. Click the icon to open Settings, or right-click for Learned words and Quit. An AppImage can start the tray with the same `tray` argument.
 
@@ -38,7 +38,7 @@ For a new adapter, test holding and releasing the shortcut, moving the original 
 
 ## Wearable dictation button
 
-Pair the wearable in GNOME Bluetooth settings as a Bluetooth Low Energy keyboard using HID over GATT. A USB receiver also works when it presents the button as a keyboard. Set **Peripheral shortcut** under **DelphiScribe → General settings** to reserve a separate start/stop key for the button. Focus the window where you want the text to go. [Bluetooth HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile-hogp/)
+Pair the wearable in GNOME Bluetooth settings as a Bluetooth Low Energy keyboard using HID over GATT. A USB receiver also works when it presents the button as a keyboard. Set **Peripheral shortcut** under **DelphiScribe → Settings → General** to reserve a separate start/stop key for the button. Focus the window where you want the text to go. [Bluetooth HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile-hogp/)
 
 | Control | Example GNOME binding | Firmware behavior |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ systemctl --user status pipewire-pulse.socket pipewire-pulse.service
 pactl info
 ```
 
-**The selected microphone is unavailable.** Reconnect it or choose a connected mic in **DelphiScribe → General settings**. A capture started with `DELPHISCRIBE_DEVICE` or `serve --device` uses that input until the override is removed. For a system default device, check the mic selection and mute state in the desktop sound settings.
+**The selected microphone is unavailable.** Reconnect it or choose a connected mic in **DelphiScribe → Settings → General**. A capture started with `DELPHISCRIBE_DEVICE` or `serve --device` uses that input until the override is removed. For a system default device, check the mic selection and mute state in the desktop sound settings.
 
 ```sh
 pactl get-default-source

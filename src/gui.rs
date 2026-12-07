@@ -31,14 +31,18 @@ use crate::{
     sounds::{ChimeSet, Sounds},
 };
 
+#[cfg(debug_assertions)]
+mod capture;
 mod history_page;
 mod model_page;
 mod shortcut;
 mod snippet_section;
+mod title_bar;
 use history_page::HistoryPage;
 use model_page::ModelPage;
 use shortcut::{Capture, Target as ShortcutTarget};
 use snippet_section::{SnippetEditor, app_style_rows};
+use title_bar::TitleBar;
 
 const APP_ID: &str = "org.delphiscribe.DelphiScribe";
 const APP_ICON: &[u8] = include_bytes!("../assets/brand/delphiscribe.png");
@@ -70,11 +74,13 @@ const SHORTCUTS: &[&str] = &[
 pub fn run(page: Page) -> Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(APP_ICON).context("Read app icon")?);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id(APP_ID)
-            .with_icon(Arc::clone(&icon))
-            .with_inner_size([818.0, 694.0])
-            .with_min_inner_size([450.0, 425.0]),
+        viewport: title_bar::viewport(
+            egui::ViewportBuilder::default()
+                .with_app_id(APP_ID)
+                .with_icon(Arc::clone(&icon))
+                .with_inner_size([818.0, 694.0 + title_bar::HEIGHT])
+                .with_min_inner_size([450.0, 425.0 + title_bar::HEIGHT]),
+        ),
         ..Default::default()
     };
     eframe::run_native(
@@ -303,6 +309,7 @@ async fn open_manual() -> Result<()> {
 struct Preferences {
     page: Page,
     mark: TextureHandle,
+    title_bar: TitleBar,
     saved: Settings,
     draft: Settings,
     microphones: Microphones,
@@ -353,8 +360,9 @@ impl Preferences {
                     [icon.width as usize, icon.height as usize],
                     &icon.rgba,
                 ),
-                egui::TextureOptions::LINEAR,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             ),
+            title_bar: TitleBar::new(),
             draft: saved.clone(),
             saved,
             microphones,
@@ -503,6 +511,7 @@ impl Preferences {
     fn navigation(&mut self, ctx: &GuiContext, compact: bool) {
         let palette = Palette::for_theme(ctx.theme());
         let frame = Frame::new().fill(palette.chrome);
+        let corner = TitleBar::corner(ctx);
         if compact {
             egui::TopBottomPanel::top("settings header")
                 .frame(frame.inner_margin(Margin::symmetric(INSET, 7)))
@@ -529,14 +538,20 @@ impl Preferences {
             egui::SidePanel::left("settings navigation")
                 .exact_width(RAIL_WIDTH)
                 .resizable(false)
-                .frame(frame.inner_margin(Margin::symmetric(12, 22)))
+                .frame(
+                    frame
+                        .inner_margin(Margin {
+                            left: 12,
+                            right: 12,
+                            top: 14,
+                            bottom: 18,
+                        })
+                        .corner_radius(CornerRadius {
+                            sw: corner,
+                            ..CornerRadius::ZERO
+                        }),
+                )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(4.0);
-                        ui.image((self.mark.id(), Vec2::splat(30.0)));
-                        ui.label(RichText::new("DelphiScribe").size(16.0).strong());
-                    });
-                    ui.add_space(26.0);
                     for page in Page::ALL {
                         self.navigation_item(ui, page, true);
                     }
@@ -680,13 +695,19 @@ impl Preferences {
         }
     }
 
-    fn footer(&mut self, ctx: &GuiContext) {
+    fn footer(&mut self, ctx: &GuiContext, compact: bool) {
         let palette = Palette::for_theme(ctx.theme());
+        let corner = TitleBar::corner(ctx);
         egui::TopBottomPanel::bottom("save settings")
             .frame(
                 Frame::new()
                     .fill(palette.chrome)
-                    .inner_margin(Margin::symmetric(INSET, 12)),
+                    .inner_margin(Margin::symmetric(INSET, 12))
+                    .corner_radius(CornerRadius {
+                        sw: if compact { corner } else { 0 },
+                        se: corner,
+                        ..CornerRadius::ZERO
+                    }),
             )
             .show(ctx, |ui| {
                 ui.painter().hline(
@@ -1462,7 +1483,12 @@ impl Preferences {
 }
 
 impl eframe::App for Preferences {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        title_bar::clear_color()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &GuiContext, input: &mut egui::RawInput) {
+        self.title_bar.raw_input(input);
         let Some(capture) = &mut self.shortcut_capture else {
             return;
         };
@@ -1492,8 +1518,9 @@ impl eframe::App for Preferences {
         self.update_manual();
         self.models.update();
         let compact = ctx.screen_rect().width() < COMPACT_WIDTH;
+        self.title_bar.show(ctx, &self.mark, self.page.label());
         self.navigation(ctx, compact);
-        self.footer(ctx);
+        self.footer(ctx, compact);
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1538,6 +1565,7 @@ impl eframe::App for Preferences {
                     });
             });
         self.shortcut_modal(ctx);
+        self.title_bar.finish(ctx);
     }
 }
 

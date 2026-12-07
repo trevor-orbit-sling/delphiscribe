@@ -147,6 +147,14 @@ pub fn cleanup_model(dir: &Path, choice: CleanupModel) -> Option<ModelFile> {
         .find(|model| dir.join(model.filename).is_file())
 }
 
+/// The model for voice editing: the larger cleanup model when installed,
+/// because rewrites need more than tidying, otherwise the small one.
+pub fn edit_model(dir: &Path) -> Option<ModelFile> {
+    [CLEANUP_LARGE, CLEANUP_SMALL]
+        .into_iter()
+        .find(|model| dir.join(model.filename).is_file())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Status {
     Missing,
@@ -412,6 +420,18 @@ mod tests {
         assert_eq!(chosen(CleanupModel::Small), Some(CLEANUP_SMALL.filename));
         assert_eq!(chosen(CleanupModel::Large), Some(CLEANUP_LARGE.filename));
         assert_eq!(chosen(CleanupModel::Off), None);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_prefers_the_larger_cleanup_model() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chosen = || edit_model(dir.path()).map(|model| model.filename);
+        assert_eq!(chosen(), None);
+        fs::write(dir.path().join(CLEANUP_SMALL.filename), b"model fixture")?;
+        assert_eq!(chosen(), Some(CLEANUP_SMALL.filename));
+        fs::write(dir.path().join(CLEANUP_LARGE.filename), b"model fixture")?;
+        assert_eq!(chosen(), Some(CLEANUP_LARGE.filename));
         Ok(())
     }
 

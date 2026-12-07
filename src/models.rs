@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, Stream};
 
+use std::sync::Arc;
+
 use crate::{
-    audio::trim_silence, cleanup, live, phrase_cleanup, profile::Profile,
+    audio::trim_silence, cleanup, edit, live, phrase_cleanup, profile::Profile,
     settings::DictationLanguage, vocabulary::Vocabulary,
 };
 
@@ -38,7 +40,7 @@ pub struct Transcript {
 
 pub struct Engine {
     session: Session,
-    normalizer: Option<Normalizer>,
+    normalizer: Option<Arc<Normalizer>>,
     pub backend: String,
     pub live: bool,
     options: RunOptions,
@@ -94,7 +96,7 @@ impl Engine {
                             weights.file_name().unwrap_or_default().to_string_lossy(),
                             began.elapsed().as_millis()
                         );
-                        Some(normalizer)
+                        Some(Arc::new(normalizer))
                     }
                     Err(error) => {
                         eprintln!(
@@ -119,6 +121,12 @@ impl Engine {
 
     pub fn cleanup_available(&self) -> bool {
         self.normalizer.is_some()
+    }
+
+    /// The running cleanup worker, so voice editing can share it when it uses
+    /// the same model.
+    pub fn normalizer(&self) -> Option<Arc<Normalizer>> {
+        self.normalizer.clone()
     }
 
     pub fn stream(&mut self) -> Result<Stream<'_>> {
@@ -193,6 +201,7 @@ pub struct Normalizer {
     child: Child,
     http: Client,
     cpu: bool,
+    model: PathBuf,
     _runtime: TempDir,
 }
 
@@ -214,6 +223,31 @@ struct Message {
 
 impl Normalizer {
     pub fn start(binary: &Path, model: &Path, cpu: bool) -> Result<Self> {
+        let normalizer = Self::launch(binary, model, cpu)?;
+        // Warm the shared prompt prefix so the first dictation reuses its cache.
+        normalizer
+            .complete(
+                "um so this is a warm up",
+                Profile::Clean,
+                None,
+                Duration::from_secs(60),
+            )
+            .context("warm the cleanup model")?;
+        Ok(normalizer)
+    }
+
+    /// Start a worker for voice editing only. It skips the cleanup warm-up,
+    /// which would fill the prompt cache with the wrong prompt.
+    pub fn start_for_editing(binary: &Path, model: &Path, cpu: bool) -> Result<Self> {
+        Self::launch(binary, model, cpu)
+    }
+
+    /// The model file this worker runs.
+    pub fn model(&self) -> &Path {
+        &self.model
+    }
+
+    fn launch(binary: &Path, model: &Path, cpu: bool) -> Result<Self> {
         let runtime = tempfile::Builder::new().prefix("delphiscribe-").tempdir()?;
         let socket = runtime.path().join("cleanup.sock");
         let binary = binary.canonicalize().context("locate llama-server")?;
@@ -230,7 +264,7 @@ impl Normalizer {
             .args(["--offline", "--host"])
             .arg(&socket)
             .arg("-m")
-            .arg(model)
+            .arg(&model)
             .args(["--n-gpu-layers", if cpu { "0" } else { "all" }])
             .args([
                 "--parallel",
@@ -252,6 +286,7 @@ impl Normalizer {
             child,
             http,
             cpu,
+            model,
             _runtime: runtime,
         };
         let started = Instant::now();
@@ -274,16 +309,36 @@ impl Normalizer {
             }
             thread::sleep(Duration::from_millis(50));
         }
-        // Warm the shared prompt prefix so the first dictation reuses its cache.
-        normalizer
-            .complete(
-                "um so this is a warm up",
-                Profile::Clean,
-                None,
-                Duration::from_secs(60),
-            )
-            .context("warm the cleanup model")?;
         Ok(normalizer)
+    }
+
+    /// Rewrite `text` as the spoken `instruction` asks. Returns the checked
+    /// replacement, with the original's surrounding spaces kept.
+    pub fn edit(&self, instruction: &str, text: &str) -> Result<String> {
+        let completion: Completion = self
+            .http
+            .post("http://localhost/v1/chat/completions")
+            .timeout(edit::budget(text, self.cpu))
+            .json(&serde_json::json!({
+                "temperature": 0,
+                "max_tokens": edit::max_tokens(text),
+                "cache_prompt": true,
+                "messages": edit::messages(instruction, text),
+            }))
+            .send()?
+            .error_for_status()?
+            .json()?;
+        let choice = completion
+            .choices
+            .into_iter()
+            .next()
+            .context("empty rewrite response")?;
+        ensure!(
+            choice.finish_reason != "length",
+            "the rewrite reached its output limit"
+        );
+        edit::sanitize(&choice.message.content, text, instruction)
+            .map_err(|reason| anyhow::anyhow!(reason))
     }
 
     pub fn normalize(

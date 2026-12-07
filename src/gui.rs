@@ -24,11 +24,12 @@ use crate::{
     autostart, learned,
     profile::Profile,
     settings::{
-        CleanupContext, CustomWord, DictationLanguage, MAX_CUSTOM_WORD_LENGTH, OverlayColor,
-        OverlayStyle, Settings, Theme, parse_hex_color,
+        CleanupContext, CustomWord, DetectedKeys, DictationLanguage, INSERT_TIP_LIMIT,
+        MAX_CUSTOM_WORD_LENGTH, OverlayColor, OverlayStyle, Settings, Theme, parse_hex_color,
     },
-    shortcuts::{self, Agreement},
+    shortcuts::{self, Agreement, KeyEnvironment},
     sounds::{ChimeSet, Sounds},
+    tips,
 };
 
 #[cfg(debug_assertions)]
@@ -41,7 +42,7 @@ mod snippet_section;
 mod title_bar;
 use components::{
     CONTENT_WIDTH, caption, card, divider, empty_state, field, field_borders, group, group_header,
-    heavy, help, page_header, primary, quiet_label, section, segmented, select_button,
+    heavy, help, page_header, primary, quiet_label, row_warning, section, segmented, select_button,
     selection_label, semibold, setting_toggle, stacks, toggle_row,
 };
 use history_page::HistoryPage;
@@ -139,7 +140,7 @@ impl Page {
 
     fn summary(self) -> &'static str {
         match self {
-            Self::General => "Shortcuts, language, microphone and sound.",
+            Self::General => "Keys, language, microphone and sound.",
             Self::Styles => "How DelphiScribe tidies what you say before it types it.",
             Self::Words => "Names and terms that dictation should spell your way.",
             Self::Snippets => {
@@ -373,6 +374,12 @@ struct Preferences {
     history: HistoryPage,
     shortcut_capture: Option<Capture>,
     shortcut_check: ShortcutCheck,
+    /// GNOME shortcuts and keyboard keys, read once when the window opens.
+    keys: KeyEnvironment,
+    /// Keys chosen by detection because the settings file had none.
+    detected: DetectedKeys,
+    /// How many times the tip after inserting has been shown.
+    tips_shown: u32,
     start_at_login: bool,
     startup_error: Option<String>,
     sounds: Sounds,
@@ -390,10 +397,12 @@ struct Preferences {
 impl Preferences {
     fn new(ctx: &GuiContext, page: Page, icon: &egui::IconData) -> Self {
         install_styles(ctx);
-        let (saved, notice) = match Settings::load() {
-            Ok(saved) => (saved, None),
+        let keys = KeyEnvironment::read();
+        let (saved, detected, notice) = match Settings::load_resolved(&keys) {
+            Ok((saved, detected)) => (saved, detected, None),
             Err(error) => (
                 Settings::default(),
+                DetectedKeys::default(),
                 Some(Notice::new(
                     format!("Couldn’t load settings. {error:#}"),
                     true,
@@ -434,6 +443,9 @@ impl Preferences {
             history: HistoryPage::default(),
             shortcut_capture: None,
             shortcut_check: ShortcutCheck::default(),
+            keys,
+            detected,
+            tips_shown: tips::shown(),
             start_at_login,
             startup_error,
             sounds: Sounds::default(),
@@ -482,6 +494,10 @@ impl Preferences {
         }
         if capture::state("saved") {
             self.notice = Some(Notice::new("Settings saved.", false));
+        }
+        // A key GNOME already uses, to show the clash warning.
+        if capture::state("clash") {
+            self.draft.edit_hotkey = Some("<Alt>F4".into());
         }
     }
 
@@ -539,7 +555,7 @@ impl Preferences {
             return;
         }
 
-        let result = Settings::load().and_then(|settings| {
+        let result = Settings::load_resolved(&self.keys).and_then(|(settings, _)| {
             ensure!(
                 settings == self.saved,
                 "Settings changed in another window. Reopen this window to load those changes."
@@ -555,6 +571,8 @@ impl Preferences {
                 if needs_restart {
                     self.shortcut_check.checked_at = None;
                 }
+                // Detected keys are saved now, so they are no longer guesses.
+                self.detected = DetectedKeys::default();
                 self.saved = self.draft.clone();
                 let accepted = std::mem::take(&mut self.accepted);
                 let mut failure = false;
@@ -834,8 +852,15 @@ impl Preferences {
     }
 
     fn general(&mut self, ui: &mut Ui) {
-        group(ui, "Shortcuts", |ui| {
-            for (index, target) in ShortcutTarget::ALL.into_iter().enumerate() {
+        group(ui, "Keys", |ui| {
+            // The peripheral key predates tap-or-hold keys. It stays visible
+            // only for people who saved one, so they can change or remove it.
+            let peripheral =
+                self.saved.peripheral_hotkey.is_some() || self.draft.peripheral_hotkey.is_some();
+            let rows = ShortcutTarget::ALL
+                .into_iter()
+                .filter(|target| peripheral || *target != ShortcutTarget::Peripheral);
+            for (index, target) in rows.enumerate() {
                 if index > 0 {
                     divider(ui);
                 }
@@ -843,10 +868,7 @@ impl Preferences {
             }
         });
         if !self.draft.same_shortcuts(&self.saved) {
-            caption(
-                ui,
-                "Restart the dictation daemon after saving a new shortcut.",
-            );
+            caption(ui, "Restart the dictation daemon after saving a new key.");
         } else {
             self.shortcut_check.show(ui, &self.saved);
         }
@@ -943,6 +965,18 @@ impl Preferences {
             "Insert text at natural pauses",
             &mut self.draft.auto_insert,
         );
+        divider(ui);
+        let mut tip = self.draft.shows_insert_tip(self.tips_shown);
+        let note = if self.draft.insert_tip.is_none() {
+            format!(
+                "Shows the edit key after you dictate. Stops by itself after {INSERT_TIP_LIMIT} dictations."
+            )
+        } else {
+            "Shows the edit key after you dictate.".to_owned()
+        };
+        if toggle_row(ui, "Show a tip after inserting", Some(&note), &mut tip).changed() {
+            self.draft.insert_tip = Some(tip);
+        }
     }
 
     /// Shown when the saved language and mode skip the cleanup pass.
@@ -971,20 +1005,51 @@ impl Preferences {
     }
 
     fn shortcut_row(&mut self, ui: &mut Ui, target: ShortcutTarget) {
-        let value = target
-            .key(&self.draft)
-            .map_or_else(|| "Disabled".into(), shortcuts::label);
+        let key = target.key(&self.draft);
+        let value = key.map_or_else(|| "Disabled".into(), shortcuts::label);
+        let detected = match target {
+            ShortcutTarget::Dictation => self.detected.dictation.as_deref(),
+            ShortcutTarget::Edit => self.detected.edit.as_deref(),
+            ShortcutTarget::Peripheral => None,
+        }
+        .filter(|detected| key == Some(*detected));
         let note = match target {
-            ShortcutTarget::Hold => "Records while you hold the key.",
-            ShortcutTarget::Toggle => "Press to start recording and again to stop.",
-            ShortcutTarget::Peripheral => "For a button that sends a keyboard key.",
+            ShortcutTarget::Dictation => "Tap to start and stop, or hold to talk.",
+            ShortcutTarget::Edit => {
+                "Rewrites the selection or your last dictation. Tap or hold, then say what to change."
+            }
+            ShortcutTarget::Peripheral => {
+                "For a button that sends a keyboard key. Starts and stops."
+            }
         };
-        let clicked = field(ui, target.label(), Some(note), |ui, width, label| {
+        let note = if detected.is_some() {
+            format!("Detected: free on this computer. {note}")
+        } else {
+            note.to_owned()
+        };
+        let clicked = field(ui, target.label(), Some(&note), |ui, width, label| {
             ui.add_sized(vec2(width, ROW_HEIGHT), Button::new(value).truncate())
                 .labelled_by(label)
-                .on_hover_text("Choose a shortcut")
+                .on_hover_text("Press to choose a key")
                 .clicked()
         });
+        if let Some(key) = key {
+            let warning = if let Some(other) = target.taken_by(&self.draft, key) {
+                Some(format!(
+                    "The {} uses this key too. Choose a different key.",
+                    other.label().to_lowercase()
+                ))
+            } else {
+                self.keys.clash(key).map(|owner| {
+                    format!(
+                        "{owner}. Choose another key, or change it in GNOME Settings → Keyboard."
+                    )
+                })
+            };
+            if let Some(warning) = warning {
+                row_warning(ui, &warning);
+            }
+        }
         if clicked {
             self.shortcut_capture = Some(Capture {
                 target,
@@ -999,23 +1064,26 @@ impl Preferences {
             return;
         };
         if let Some(value) = &value
-            && ShortcutTarget::ALL.into_iter().any(|target| {
-                target != capture.target
-                    && target
-                        .key(&self.draft)
-                        .is_some_and(|key| value.eq_ignore_ascii_case(key))
-            })
+            && let Some(other) = capture.target.taken_by(&self.draft, value)
         {
-            capture.error = Some("Another recording shortcut already uses that key.");
+            capture.error = Some(match other {
+                ShortcutTarget::Dictation => "The dictation key already uses that key.",
+                ShortcutTarget::Edit => "The edit key already uses that key.",
+                ShortcutTarget::Peripheral => "The peripheral key already uses that key.",
+            });
             return;
         }
         match capture.target {
-            ShortcutTarget::Hold => {
+            ShortcutTarget::Dictation => {
                 if let Some(value) = value {
                     self.draft.hotkey = value;
                 }
             }
-            ShortcutTarget::Toggle => self.draft.toggle_hotkey = value,
+            ShortcutTarget::Edit => {
+                if let Some(value) = value {
+                    self.draft.edit_hotkey = Some(value);
+                }
+            }
             ShortcutTarget::Peripheral => self.draft.peripheral_hotkey = value,
         }
         self.shortcut_capture = None;
@@ -1043,18 +1111,16 @@ impl Preferences {
                             }
                         }
                     });
-                if ui.button("Record a shortcut").clicked() {
+                if ui.button("Press a key instead").clicked() {
                     capture.presets = false;
                     capture.error = None;
                 }
             } else {
-                ui.label("Press a function key or a combination with Ctrl or Alt.");
-                match capture.target {
-                    ShortcutTarget::Hold => help(ui, "Use a single key for insertion while held."),
-                    ShortcutTarget::Toggle | ShortcutTarget::Peripheral => {
-                        help(ui, "Press once to start recording and again to stop.");
-                    }
-                }
+                ui.label("Press the key you want to use.");
+                help(
+                    ui,
+                    "Use a function key, or add Ctrl or Alt. For Pause or Scroll Lock, choose from common keys.",
+                );
                 if ui.button("Choose from common keys").clicked() {
                     capture.presets = true;
                     capture.error = None;
@@ -1065,7 +1131,8 @@ impl Preferences {
             }
             ui.horizontal(|ui| {
                 cancel = ui.button("Cancel").clicked();
-                if capture.target != ShortcutTarget::Hold && ui.button("Disable shortcut").clicked()
+                if capture.target == ShortcutTarget::Peripheral
+                    && ui.button("Remove key").clicked()
                 {
                     chosen = Some(None);
                 }
@@ -2300,6 +2367,9 @@ struct Palette {
     accent_text: Color32,
     accent_surface: Color32,
     error: Color32,
+    /// The mark beside a warning, and its text, which meets contrast on the surface.
+    warning: Color32,
+    warning_text: Color32,
 }
 
 impl Palette {
@@ -2317,6 +2387,8 @@ impl Palette {
                 accent_text: Color32::from_rgb(20, 45, 56),
                 accent_surface: Color32::from_rgb(36, 80, 90),
                 error: Color32::from_rgb(255, 171, 152),
+                warning: Color32::from_rgb(244, 185, 66),
+                warning_text: Color32::from_rgb(250, 214, 140),
             },
             egui::Theme::Light => Self {
                 background: Color32::from_rgb(247, 246, 240),
@@ -2330,6 +2402,8 @@ impl Palette {
                 accent_text: Color32::WHITE,
                 accent_surface: Color32::from_rgb(220, 239, 233),
                 error: Color32::from_rgb(153, 55, 41),
+                warning: Color32::from_rgb(214, 144, 0),
+                warning_text: Color32::from_rgb(122, 75, 0),
             },
         }
     }

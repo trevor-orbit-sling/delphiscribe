@@ -171,6 +171,23 @@ pub(super) fn caption(ui: &mut Ui, text: &str) {
     });
 }
 
+/// A warning about the row above it, such as a key another app already uses.
+/// A small amber mark keeps it from reading as ordinary help text.
+pub(super) fn row_warning(ui: &mut Ui, text: &str) {
+    let palette = Palette::for_theme(ui.ctx().theme());
+    ui.add_space(2.0);
+    ui.horizontal_top(|ui| {
+        let (mark, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+        ui.painter()
+            .circle_filled(mark.center() + vec2(0.0, 0.5), 3.5, palette.warning);
+        ui.add(
+            egui::Label::new(RichText::new(text).small().color(palette.warning_text))
+                .wrap_mode(TextWrapMode::Wrap),
+        );
+    });
+    ui.add_space(4.0);
+}
+
 /// What a list shows before it has anything in it, with one way forward.
 pub(super) fn empty_state(ui: &mut Ui, title: &str, body: &str, action: Option<&str>) -> bool {
     let mut clicked = false;

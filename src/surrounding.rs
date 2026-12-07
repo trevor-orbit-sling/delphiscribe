@@ -360,6 +360,103 @@ async fn read_text(
         .then_some(result)
 }
 
+/// What voice editing needs from the focused field: the caret, the selection
+/// and its text, and the text just left of the caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSnapshot {
+    pub node: Node,
+    pub caret: i32,
+    /// The first selection as returned by the editor, which may be backwards.
+    pub selection: Option<(i32, i32)>,
+    pub selected: String,
+    /// Up to the requested number of characters ending at the caret.
+    pub before: String,
+}
+
+/// Editing reads more text than spacing does, so it gets a longer budget.
+const SNAPSHOT_BUDGET: Duration = Duration::from_millis(400);
+
+/// Read the focused editable field of `pid` for voice editing. Returns `None`
+/// for password fields, read-only fields, or when the editor does not answer
+/// in time. Selections longer than `max_selection` characters are reported
+/// with empty text so they are never edited partially.
+pub async fn snapshot(
+    pid: u32,
+    before_chars: usize,
+    max_selection: usize,
+) -> Option<FieldSnapshot> {
+    if pid == 0 {
+        return None;
+    }
+    timeout(
+        SNAPSHOT_BUDGET,
+        with_shared_bus(|bus, apps| async move {
+            let node = focused_node(&bus, pid, apps).await?;
+            read_snapshot(&bus, node, before_chars.min(LIMIT * 2), max_selection).await
+        }),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn read_snapshot(
+    bus: &Connection,
+    node: Node,
+    before_chars: usize,
+    max_selection: usize,
+) -> Option<FieldSnapshot> {
+    let accessible = node_proxy(bus, &node, ACCESSIBLE).await.ok()?;
+    let editable = || async {
+        let role: u32 = accessible.call("GetRole", &()).await.ok()?;
+        let states: Vec<u32> = accessible.call("GetState", &()).await.ok()?;
+        Some(role != PASSWORD_TEXT && is_focused_editable(&states))
+    };
+    if editable().await != Some(true) {
+        return None;
+    }
+    let text = node_proxy(bus, &node, TEXT).await.ok()?;
+    let caret: i32 = text.get_property("CaretOffset").await.ok()?;
+    if caret < 0 {
+        return None;
+    }
+    let selections: i32 = text.call("GetNSelections", &()).await.unwrap_or(0);
+    let selection = if selections > 0 {
+        let (start, end): (i32, i32) = text.call("GetSelection", &(0_i32,)).await.ok()?;
+        (start >= 0 && end >= 0 && start != end).then_some((start, end))
+    } else {
+        None
+    };
+    let selected = match selection {
+        Some((start, end)) if usize::try_from((end - start).abs()).ok()? <= max_selection => {
+            let text: String = text
+                .call("GetText", &(start.min(end), start.max(end)))
+                .await
+                .ok()?;
+            text
+        }
+        _ => String::new(),
+    };
+    let wanted = i32::try_from(before_chars).ok()?;
+    let start = caret.saturating_sub(wanted).max(0);
+    let before: String = if start == caret {
+        String::new()
+    } else {
+        text.call("GetText", &(start, caret)).await.ok()?
+    };
+    // The field may have changed role or focus while it was read.
+    if editable().await != Some(true) {
+        return None;
+    }
+    Some(FieldSnapshot {
+        node,
+        caret,
+        selection,
+        selected,
+        before,
+    })
+}
+
 fn field_range(length: i32, caret: i32, max_chars: i32) -> (i32, i32) {
     let count = max_chars.min(length);
     let start = (caret.min(length) - count / 2).clamp(0, length - count);

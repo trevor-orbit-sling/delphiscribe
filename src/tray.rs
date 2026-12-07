@@ -61,7 +61,7 @@ impl ksni::Tray for SettingsTray {
             }
             .into(),
             StandardItem {
-                label: "Learned words".into(),
+                label: "Words & snippets".into(),
                 activate: Box::new(|tray: &mut Self| tray.open(true)),
                 ..Default::default()
             }

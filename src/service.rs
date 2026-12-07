@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use tokio::{
-    sync::{OnceCell, mpsc},
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 use zbus::{fdo, interface, message::Header};
@@ -55,9 +55,54 @@ struct Session {
     sender: String,
     save_history: bool,
     live_corrections: bool,
-    field: OnceCell<Option<surrounding::Node>>,
+    /// The focused field at key press, captured in the background so recording
+    /// starts without waiting for the accessibility tree. `None` while pending.
+    field: watch::Receiver<Option<Option<surrounding::Node>>>,
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
+}
+
+impl Session {
+    /// Wait for the background capture of the original field. Never captures a
+    /// field itself, so a later focus change cannot become the original field.
+    async fn original_field(&self) -> Option<surrounding::Node> {
+        wait_for_field(self.field.clone()).await
+    }
+}
+
+async fn wait_for_field(
+    mut field: watch::Receiver<Option<Option<surrounding::Node>>>,
+) -> Option<surrounding::Node> {
+    field
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|value| value.clone().flatten())
+}
+
+/// Capture the focused field now. The capture is bounded by the accessibility
+/// query budget, so anything waiting on it waits at most about 120 ms.
+fn capture_field(pid: u32) -> watch::Receiver<Option<Option<surrounding::Node>>> {
+    let (sender, receiver) = watch::channel(None);
+    if pid == 0 {
+        sender.send_replace(Some(None));
+    } else {
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let field = surrounding::focused_field(pid).await;
+            eprintln!(
+                "timing: original field {} in {} ms",
+                if field.is_some() {
+                    "captured"
+                } else {
+                    "unavailable"
+                },
+                started.elapsed().as_millis()
+            );
+            sender.send_replace(Some(field));
+        });
+    }
+    receiver
 }
 
 #[derive(Default)]
@@ -200,7 +245,7 @@ impl DictationService {
             sender: sender.to_owned(),
             save_history: settings.save_history,
             live_corrections,
-            field: OnceCell::new(),
+            field: capture_field(pid),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
         });
@@ -277,6 +322,20 @@ impl DictationService {
         (std::mem::take(&mut progress.pending), safe)
     }
 
+    fn destination_is_safe(&self, token: u64, window: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.latest_session.as_ref().is_some_and(|session| {
+            session.token == token
+                && !session.cancelled.load(Ordering::Relaxed)
+                && Self::target_is_safe(
+                    &state,
+                    session,
+                    &mut session.progress.lock().unwrap(),
+                    window,
+                )
+        })
+    }
+
     fn owned_session(&self, token: u64, sender: &str) -> Option<Arc<Session>> {
         let session = self.state.lock().unwrap().latest_session.clone()?;
         (session.token == token
@@ -305,7 +364,9 @@ impl DictationService {
         self.start_recording(app, window, 0, "").map_err(failed)
     }
 
-    async fn start_with_context(
+    /// Start recording and reply at once. The original field is captured in the
+    /// background; checks that need it wait for that capture.
+    fn start_with_context(
         &self,
         app: &str,
         window: u64,
@@ -316,16 +377,22 @@ impl DictationService {
             .sender()
             .map(|name| name.as_str())
             .unwrap_or_default();
-        let started = self
-            .start_recording(app, window, pid, sender)
-            .map_err(failed)?;
-        if let Some(session) = self.owned_session(started.0, sender) {
-            session
-                .field
-                .get_or_init(|| surrounding::focused_field(pid))
-                .await;
-        }
-        Ok(started)
+        self.start_recording(app, window, pid, sender)
+            .map_err(failed)
+    }
+
+    /// Reply once the original field capture has finished, with whether a field
+    /// was found. The extension only allows resuming after a focus change if
+    /// focus stayed put until this point.
+    async fn field_captured(&self, token: u64, #[zbus(header)] header: Header<'_>) -> bool {
+        let sender = header
+            .sender()
+            .map(|name| name.as_str())
+            .unwrap_or_default();
+        let Some(session) = self.owned_session(token, sender) else {
+            return false;
+        };
+        session.original_field().await.is_some()
     }
 
     fn next(&self, token: u64, window: u64) -> (String, bool) {
@@ -344,17 +411,14 @@ impl DictationService {
     }
 
     fn check_destination(&self, token: u64, window: u64) -> bool {
-        let state = self.state.lock().unwrap();
-        state.latest_session.as_ref().is_some_and(|session| {
-            session.token == token
-                && !session.cancelled.load(Ordering::Relaxed)
-                && Self::target_is_safe(
-                    &state,
-                    session,
-                    &mut session.progress.lock().unwrap(),
-                    window,
-                )
-        })
+        let started = Instant::now();
+        let safe = self.destination_is_safe(token, window);
+        eprintln!(
+            "timing: destination check {} in {} µs",
+            if safe { "passed" } else { "failed" },
+            started.elapsed().as_micros()
+        );
+        safe
     }
 
     async fn verify_original_field(
@@ -370,12 +434,19 @@ impl DictationService {
         let Some(session) = self.owned_session(token, sender) else {
             return false;
         };
-        let Some(Some(field)) = session.field.get() else {
+        let started = Instant::now();
+        let Some(field) = session.original_field().await else {
             return false;
         };
-        window == session.window
-            && surrounding::focused_field(session.pid).await.as_ref() == Some(field)
-            && self.check_destination(token, window)
+        let verified = window == session.window
+            && surrounding::focused_field(session.pid).await.as_ref() == Some(&field)
+            && self.destination_is_safe(token, window);
+        eprintln!(
+            "timing: original field check {} in {} ms",
+            if verified { "passed" } else { "failed" },
+            started.elapsed().as_millis()
+        );
+        verified
     }
 
     fn session_transcript(&self, token: u64, #[zbus(header)] header: Header<'_>) -> String {
@@ -417,14 +488,23 @@ impl DictationService {
             return (String::new(), false);
         }
         // Spacing only needs the characters immediately left of the insertion point.
-        let field = session.field.get().and_then(Option::as_ref);
-        match surrounding::read(pid, 4, false, field).await {
+        let started = Instant::now();
+        let field = session.original_field().await;
+        let result = match surrounding::read(pid, 4, false, field.as_ref()).await {
             Some(text) if available() => (text, true),
             _ => (String::new(), false),
-        }
+        };
+        eprintln!(
+            "timing: preceding text {} in {} ms",
+            if result.1 { "read" } else { "unavailable" },
+            started.elapsed().as_millis()
+        );
+        result
     }
 
     async fn finish(&self, token: u64, window: u64) -> fdo::Result<(String, bool)> {
+        let received = Instant::now();
+        eprintln!("timing: Finish received");
         let active = {
             let mut state = self.state.lock().unwrap();
             let Operation::Recording(active) = &state.operation else {
@@ -469,6 +549,10 @@ impl DictationService {
         };
         drop(segments);
         let worker_error = worker.await.err();
+        eprintln!(
+            "timing: transcription done {} ms after Finish received",
+            received.elapsed().as_millis()
+        );
         let (result, entry) = {
             let mut state = self.state.lock().unwrap();
             state.operation = Operation::Idle;
@@ -499,14 +583,23 @@ impl DictationService {
             }
         };
         if let Some(entry) = entry {
-            let saved = tokio::task::spawn_blocking(|| History::new()?.save_if_enabled(entry))
-                .await
-                .context("Run history checkpoint")
-                .and_then(|result| result);
-            if let Err(error) = saved {
-                eprintln!("Couldn’t save dictation history ({error:#}).");
-            }
+            // History is not needed to insert the text, so save it after replying.
+            tokio::spawn(async move {
+                let saved = tokio::task::spawn_blocking(|| History::new()?.save_if_enabled(entry))
+                    .await
+                    .context("Run history checkpoint")
+                    .and_then(|result| result);
+                if let Err(error) = saved {
+                    eprintln!("Couldn’t save dictation history ({error:#}).");
+                }
+            });
         }
+        eprintln!(
+            "timing: Finish returned {} chars (safe: {}) {} ms after it was received",
+            result.0.chars().count(),
+            result.1,
+            received.elapsed().as_millis()
+        );
         Ok(result)
     }
 
@@ -730,12 +823,8 @@ async fn process_segments(
         && session.profile != Profile::Literal
         && settings.cleanup_context != CleanupContext::Off;
     let editor_context = if requested {
-        match session
-            .field
-            .get_or_init(|| surrounding::focused_field(session.pid))
-            .await
-        {
-            Some(field) => cleanup_context(session.pid, settings.cleanup_context, field).await,
+        match session.original_field().await {
+            Some(field) => cleanup_context(session.pid, settings.cleanup_context, &field).await,
             None => None,
         }
     } else {
@@ -907,7 +996,7 @@ mod tests {
             sender: String::new(),
             save_history: false,
             live_corrections: false,
-            field: OnceCell::new(),
+            field: capture_field(0),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
         };
@@ -923,5 +1012,36 @@ mod tests {
         assert!(progress.pending.is_empty());
         assert!(progress.blocked);
         assert_eq!(progress.transcript.text, "Open the door.");
+    }
+
+    fn node(path: &str) -> surrounding::Node {
+        (":1.42".to_owned(), path.try_into().unwrap())
+    }
+
+    #[tokio::test]
+    async fn checks_wait_for_the_background_field_capture() {
+        let (sender, receiver) = watch::channel(None);
+        let check = tokio::spawn(wait_for_field(receiver.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !check.is_finished(),
+            "a check must not decide before the capture"
+        );
+        sender.send_replace(Some(Some(node("/field/original"))));
+        drop(sender);
+        assert_eq!(check.await.unwrap(), Some(node("/field/original")));
+        // Later checks still see the captured field after the capture task ends.
+        assert_eq!(
+            wait_for_field(receiver).await,
+            Some(node("/field/original"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_capture_leaves_no_original_field() {
+        let (sender, receiver) = watch::channel(None);
+        drop(sender);
+        assert_eq!(wait_for_field(receiver).await, None);
+        assert_eq!(wait_for_field(capture_field(0)).await, None);
     }
 }

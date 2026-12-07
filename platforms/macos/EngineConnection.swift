@@ -26,25 +26,46 @@ private struct EngineRequest: Encodable, Sendable {
     var pcm: String?
 }
 
+enum EngineStderrEvent: Sendable {
+    case receivedOutput
+    case finished(bytes: Int, capped: Bool)
+    case readFailed
+}
+
 final class EngineConnection: @unchecked Sendable {
     private let process: Process
     private let input: FileHandle
     private let writer = DispatchQueue(label: "DelphiScribe.engine-input")
     private let receive: @Sendable (EngineEvent) -> Void
 
-    init(executable: URL, model: URL, runtime: URL, receive: @escaping @Sendable (EngineEvent) -> Void) throws {
+    init(
+        executable: URL,
+        model: URL,
+        runtime: URL,
+        stderrReport: (@Sendable (EngineStderrEvent) -> Void)? = nil,
+        receive: @escaping @Sendable (EngineEvent) -> Void
+    ) throws {
         let process = Process()
         let input = Pipe()
         let output = Pipe()
+        let errors = stderrReport.map { _ in Pipe() }
         process.executableURL = executable
         process.arguments = ["--model", model.path, "--runtime", runtime.path]
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        if let errors { process.standardError = errors }
+        else { process.standardError = FileHandle.nullDevice }
         self.process = process
         self.input = input.fileHandleForWriting
         self.receive = receive
         try process.run()
+
+        if let errors, let stderrReport {
+            let reader = errors.fileHandleForReading
+            DispatchQueue.global(qos: .utility).async {
+                Self.drainStderr(reader, report: stderrReport)
+            }
+        }
 
         let reader = output.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async {
@@ -86,6 +107,24 @@ final class EngineConnection: @unchecked Sendable {
     func stop() {
         writer.async { [input] in try? input.close() }
         if process.isRunning { process.terminate() }
+    }
+
+    private static func drainStderr(_ handle: FileHandle, report: (EngineStderrEvent) -> Void) {
+        let limit = 65_536
+        var bytes = 0
+        var capped = false
+        do {
+            while let chunk = try receiveBytes(handle) {
+                if bytes == 0 { report(.receivedOutput) }
+                // Drain the pipe to keep the decoder moving. Never decode or log its contents.
+                let room = limit - bytes
+                capped = capped || chunk.count > room
+                bytes += min(chunk.count, room)
+            }
+        } catch {
+            report(.readFailed)
+        }
+        if bytes > 0 { report(.finished(bytes: bytes, capped: capped)) }
     }
 
     private static func receiveBytes(_ handle: FileHandle) throws -> Data? {

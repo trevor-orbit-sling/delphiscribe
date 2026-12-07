@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -21,17 +21,20 @@ use tokio::{
 };
 
 use crate::{
-    learned,
+    autostart, learned,
     profile::Profile,
     settings::{
         CleanupContext, CustomWord, DictationLanguage, MAX_CUSTOM_WORD_LENGTH, OverlayColor,
-        Settings, Theme,
+        OverlayStyle, Settings, Theme, parse_hex_color,
     },
-    sounds::Sounds,
+    shortcuts::{self, Agreement},
+    sounds::{ChimeSet, Sounds},
 };
 
+mod history_page;
 mod model_page;
 mod shortcut;
+use history_page::HistoryPage;
 use model_page::ModelPage;
 use shortcut::{Capture, Target as ShortcutTarget};
 
@@ -62,7 +65,7 @@ const SHORTCUTS: &[&str] = &[
     "Scroll_Lock",
 ];
 
-pub fn run(words: bool) -> Result<()> {
+pub fn run(page: Page) -> Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(APP_ICON).context("Read app icon")?);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -75,22 +78,29 @@ pub fn run(words: bool) -> Result<()> {
     eframe::run_native(
         "DelphiScribe Settings",
         options,
-        Box::new(move |creation| Ok(Box::new(Preferences::new(&creation.egui_ctx, words, &icon)))),
+        Box::new(move |creation| Ok(Box::new(Preferences::new(&creation.egui_ctx, page, &icon)))),
     )
     .map_err(|error| anyhow::anyhow!("Open DelphiScribe Settings: {error}"))
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Page {
+pub(crate) enum Page {
     #[default]
     General,
     Appearance,
     Words,
     Models,
+    History,
 }
 
 impl Page {
-    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Words, Self::Models];
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Appearance,
+        Self::Words,
+        Self::Models,
+        Self::History,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -98,6 +108,7 @@ impl Page {
             Self::Appearance => "Appearance",
             Self::Words => "Learned words",
             Self::Models => "Models",
+            Self::History => "History",
         }
     }
 
@@ -139,6 +150,69 @@ struct Microphones {
     devices: Vec<Device>,
     refreshing: Option<mpsc::Receiver<Result<Vec<Device>>>>,
     error: bool,
+}
+
+#[derive(Default)]
+struct ShortcutCheck {
+    result: Option<Result<Option<shortcuts::Running>>>,
+    pending: Option<mpsc::Receiver<Result<Option<shortcuts::Running>>>>,
+    checked_at: Option<Instant>,
+}
+
+impl ShortcutCheck {
+    fn update(&mut self, ctx: &GuiContext) {
+        const INTERVAL: Duration = Duration::from_secs(3);
+        if let Some(receive) = &self.pending {
+            match receive.try_recv() {
+                Ok(result) => self.result = Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.result = Some(Err(anyhow::anyhow!("Shortcut check stopped")));
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.pending = None;
+            self.checked_at = Some(Instant::now());
+        }
+        if let Some(checked) = self.checked_at {
+            let until_next = INTERVAL.saturating_sub(checked.elapsed());
+            if !until_next.is_zero() {
+                ctx.request_repaint_after(until_next);
+                return;
+            }
+        }
+        let (send, receive) = mpsc::channel();
+        self.pending = Some(receive);
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let connection = zbus::Connection::session().await?;
+                shortcuts::read(&connection).await
+            };
+            let result = tokio::time::timeout(Duration::from_secs(3), result)
+                .await
+                .unwrap_or_else(|error| Err(error.into()));
+            let _ = send.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn show(&self, ui: &mut Ui, saved: &Settings) {
+        let message = match &self.result {
+            None => "Checking the running daemon…",
+            Some(Ok(None)) => "Start dictation to check the saved shortcuts.",
+            Some(Err(_)) => "Couldn’t check the running shortcuts.",
+            Some(Ok(Some(running))) => match running.compare(saved) {
+                Agreement::Matches => "The daemon loaded the saved shortcuts.",
+                Agreement::Unverified => "The daemon couldn’t verify all recording shortcuts.",
+                Agreement::Differs => {
+                    ui.label("Restart dictation to apply the saved shortcuts.");
+                    help(ui, &format!("Daemon uses {}", running.summary()));
+                    return;
+                }
+            },
+        };
+        help(ui, message);
+    }
 }
 
 impl Microphones {
@@ -231,7 +305,11 @@ struct Preferences {
     draft: Settings,
     microphones: Microphones,
     models: ModelPage,
+    history: HistoryPage,
     shortcut_capture: Option<Capture>,
+    shortcut_check: ShortcutCheck,
+    start_at_login: bool,
+    startup_error: Option<String>,
     sounds: Sounds,
     indicator_swatches: [TextureHandle; INDICATOR_STYLES.len()],
     word_form: WordForm,
@@ -244,7 +322,7 @@ struct Preferences {
 }
 
 impl Preferences {
-    fn new(ctx: &GuiContext, words: bool, icon: &egui::IconData) -> Self {
+    fn new(ctx: &GuiContext, page: Page, icon: &egui::IconData) -> Self {
         install_styles(ctx);
         let (saved, notice) = match Settings::load() {
             Ok(saved) => (saved, None),
@@ -260,8 +338,12 @@ impl Preferences {
         watch_system_theme(ctx.clone());
         let mut microphones = Microphones::default();
         microphones.refresh(ctx);
+        let (start_at_login, startup_error) = match autostart::enabled() {
+            Ok(enabled) => (enabled, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
         Self {
-            page: if words { Page::Words } else { Page::General },
+            page,
             mark: ctx.load_texture(
                 "DelphiScribe mark",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -274,11 +356,15 @@ impl Preferences {
             saved,
             microphones,
             models: ModelPage::default(),
+            history: HistoryPage::default(),
             shortcut_capture: None,
+            shortcut_check: ShortcutCheck::default(),
+            start_at_login,
+            startup_error,
             sounds: Sounds::default(),
             indicator_swatches: INDICATOR_STYLES.map(|style| style.swatch(ctx)),
             word_form: WordForm::default(),
-            focus_word: words,
+            focus_word: page == Page::Words,
             suggestions: learned::suggestions(),
             accepted: Vec::new(),
             notice,
@@ -330,10 +416,12 @@ impl Preferences {
         });
         let notice = match result {
             Ok(()) => {
-                let needs_restart = self.draft.hotkey != self.saved.hotkey
-                    || self.draft.toggle_hotkey != self.saved.toggle_hotkey
+                let needs_restart = !self.draft.same_shortcuts(&self.saved)
                     || self.draft.language != self.saved.language
                     || self.draft.live_english != self.saved.live_english;
+                if needs_restart {
+                    self.shortcut_check.checked_at = None;
+                }
                 self.saved = self.draft.clone();
                 let accepted = std::mem::take(&mut self.accepted);
                 let mut failure = false;
@@ -409,6 +497,7 @@ impl Preferences {
             egui::TopBottomPanel::top("settings header")
                 .frame(frame.inner_margin(Margin::symmetric(INSET, 7)))
                 .show(ctx, |ui| {
+                    let manual_on_own_row = ui.available_width() < 470.0;
                     ui.horizontal(|ui| {
                         ui.scope(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -416,10 +505,15 @@ impl Preferences {
                                 self.navigation_item(ui, page, false);
                             }
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.manual_button(ui)
-                        });
+                        if !manual_on_own_row {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                self.manual_button(ui)
+                            });
+                        }
                     });
+                    if manual_on_own_row {
+                        self.manual_button(ui);
+                    }
                 });
         } else {
             egui::SidePanel::left("settings navigation")
@@ -525,6 +619,11 @@ impl Preferences {
                         paint.circle_filled(origin + vec2(4.0, y + 2.5), 0.8, color);
                     }
                 }
+                Page::History => {
+                    paint.circle_stroke(origin + vec2(7.5, 7.0), 6.5, pen);
+                    paint.line_segment([origin + vec2(7.5, 3.0), origin + vec2(7.5, 7.0)], pen);
+                    paint.line_segment([origin + vec2(7.5, 7.0), origin + vec2(10.5, 9.0)], pen);
+                }
             }
         }
         if selected {
@@ -621,18 +720,23 @@ impl Preferences {
 
     fn general(&mut self, ui: &mut Ui) {
         section(ui, "Recording");
-        self.shortcut_row(ui, "Hold-to-talk shortcut", ShortcutTarget::Hold);
-        self.shortcut_row(ui, "Start/stop shortcut", ShortcutTarget::Toggle);
-        help(ui, "Press once to start recording and again to stop.");
-        if self.draft.hotkey != self.saved.hotkey
-            || self.draft.toggle_hotkey != self.saved.toggle_hotkey
-        {
+        for target in ShortcutTarget::ALL {
+            self.shortcut_row(ui, target);
+        }
+        help(
+            ui,
+            "Use the peripheral shortcut for a button that sends a keyboard key.",
+        );
+        if !self.draft.same_shortcuts(&self.saved) {
             help(
                 ui,
                 "Restart the dictation daemon after saving a new shortcut.",
             );
+        } else {
+            self.shortcut_check.show(ui, &self.saved);
         }
         self.microphone_row(ui);
+        self.startup_row(ui);
         divider(ui);
         section(ui, "Transcription");
         ui.horizontal(|ui| {
@@ -649,11 +753,11 @@ impl Preferences {
                 })
                 .response
                 .labelled_by(label.id);
-            if self.draft.language != DictationLanguage::English {
+            if !self.draft.language.supports_live() {
                 self.draft.live_english = false;
             }
         });
-        let english = self.draft.language == DictationLanguage::English;
+        let english = self.draft.language.is_english();
         ui.horizontal(|ui| {
             let label = field_label(ui, "Dictation mode");
             let live = &mut self.draft.live_english;
@@ -662,7 +766,7 @@ impl Preferences {
                 .selected_text(if *live { "Live English" } else { "Standard" })
                 .show_ui(ui, |ui| {
                     select_option(ui, live, false, "Standard");
-                    if english {
+                    if self.draft.language.supports_live() {
                         select_option(ui, live, true, "Live English");
                     }
                 })
@@ -670,10 +774,27 @@ impl Preferences {
                 .labelled_by(label.id);
         });
         if self.draft.live_english {
-            help(
+            setting_toggle(
                 ui,
-                "Insert words as you speak in English. Preferred spellings still apply.",
+                "Light cleanup for live dictation",
+                &mut self.draft.live_corrections,
             );
+            if self.draft.live_corrections {
+                help(
+                    ui,
+                    "Correct simple spoken changes to numbers or times before insertion.",
+                );
+                setting_toggle(
+                    ui,
+                    "Insert text at natural pauses",
+                    &mut self.draft.auto_insert,
+                );
+            } else {
+                help(
+                    ui,
+                    "Insert words as you speak in English. Preferred spellings still apply.",
+                );
+            }
             help(
                 ui,
                 "Download the model under Models, then restart dictation.",
@@ -685,11 +806,23 @@ impl Preferences {
                 &mut self.draft.auto_insert,
             );
             if english {
+                match self.draft.language {
+                    DictationLanguage::AustralianEnglish => {
+                        help(ui, "Uses Wattle when installed, or Cohere Transcribe.");
+                    }
+                    DictationLanguage::NewZealandEnglish => {
+                        help(
+                            ui,
+                            "Uses QuisperX Medium when installed, or Cohere Transcribe.",
+                        );
+                    }
+                    _ => (),
+                }
                 self.standard_transcription(ui);
             } else if self.draft.language == DictationLanguage::TaiwanMandarin {
                 help(
                     ui,
-                    "Uses the Taiwan Mandarin model when installed. Output is Traditional Chinese.",
+                    "Writes in Traditional Chinese. Uses Qwen3-ASR when installed, or Cohere Transcribe.",
                 );
             } else {
                 help(ui, "The Standard model writes in the selected language.");
@@ -708,14 +841,12 @@ impl Preferences {
         self.sound_controls(ui);
     }
 
-    fn shortcut_row(&mut self, ui: &mut Ui, title: &str, target: ShortcutTarget) {
-        let key = match target {
-            ShortcutTarget::Hold => Some(self.draft.hotkey.as_str()),
-            ShortcutTarget::Toggle => self.draft.toggle_hotkey.as_deref(),
-        };
-        let value = key.map_or_else(|| "Disabled".into(), shortcut::label);
+    fn shortcut_row(&mut self, ui: &mut Ui, target: ShortcutTarget) {
+        let value = target
+            .key(&self.draft)
+            .map_or_else(|| "Disabled".into(), shortcuts::label);
         ui.horizontal(|ui| {
-            let label = field_label(ui, title);
+            let label = field_label(ui, target.label());
             if ui
                 .add_sized(
                     vec2(CONTROL_WIDTH, ROW_HEIGHT),
@@ -738,14 +869,15 @@ impl Preferences {
         let Some(capture) = &mut self.shortcut_capture else {
             return;
         };
-        let other = match capture.target {
-            ShortcutTarget::Hold => self.draft.toggle_hotkey.as_deref(),
-            ShortcutTarget::Toggle => Some(self.draft.hotkey.as_str()),
-        };
-        if let (Some(value), Some(other)) = (&value, other)
-            && value.eq_ignore_ascii_case(other)
+        if let Some(value) = &value
+            && ShortcutTarget::ALL.into_iter().any(|target| {
+                target != capture.target
+                    && target
+                        .key(&self.draft)
+                        .is_some_and(|key| value.eq_ignore_ascii_case(key))
+            })
         {
-            capture.error = Some("That key is already used by the other recording shortcut.");
+            capture.error = Some("Another recording shortcut already uses that key.");
             return;
         }
         match capture.target {
@@ -755,6 +887,7 @@ impl Preferences {
                 }
             }
             ShortcutTarget::Toggle => self.draft.toggle_hotkey = value,
+            ShortcutTarget::Peripheral => self.draft.peripheral_hotkey = value,
         }
         self.shortcut_capture = None;
     }
@@ -767,20 +900,14 @@ impl Preferences {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("recording shortcut chooser")).show(ctx, |ui| {
             ui.set_width(310.0);
-            section(
-                ui,
-                match capture.target {
-                    ShortcutTarget::Hold => "Hold-to-talk shortcut",
-                    ShortcutTarget::Toggle => "Start/stop shortcut",
-                },
-            );
+            section(ui, capture.target.label());
             if capture.presets {
                 ComboBox::from_id_salt("preset shortcut")
                     .selected_text("Common keys")
                     .width(CONTROL_WIDTH)
                     .show_ui(ui, |ui| {
                         for key in SHORTCUTS {
-                            if ui.selectable_label(false, shortcut::label(key)).clicked() {
+                            if ui.selectable_label(false, shortcuts::label(key)).clicked() {
                                 chosen = Some(Some((*key).into()));
                                 ui.close();
                             }
@@ -792,8 +919,11 @@ impl Preferences {
                 }
             } else {
                 ui.label("Press a function key or a combination with Ctrl or Alt.");
-                if capture.target == ShortcutTarget::Hold {
-                    help(ui, "Use a single key for insertion while held.");
+                match capture.target {
+                    ShortcutTarget::Hold => help(ui, "Use a single key for insertion while held."),
+                    ShortcutTarget::Toggle | ShortcutTarget::Peripheral => {
+                        help(ui, "Press once to start recording and again to stop.");
+                    }
                 }
                 if ui.button("Choose from common keys").clicked() {
                     capture.presets = true;
@@ -805,8 +935,7 @@ impl Preferences {
             }
             ui.horizontal(|ui| {
                 cancel = ui.button("Cancel").clicked();
-                if capture.target == ShortcutTarget::Toggle
-                    && ui.button("Disable shortcut").clicked()
+                if capture.target != ShortcutTarget::Hold && ui.button("Disable shortcut").clicked()
                 {
                     chosen = Some(None);
                 }
@@ -843,6 +972,10 @@ impl Preferences {
                 .response
                 .labelled_by(label.id);
         });
+        help(
+            ui,
+            "Clean and Email use a local model supplied at startup with --cleanup-model.",
+        );
         ui.horizontal(|ui| {
             let label = field_label(ui, "Cleanup context");
             let context = &mut self.draft.cleanup_context;
@@ -869,15 +1002,35 @@ impl Preferences {
                 CleanupContext::LastWord => "Use the word immediately before the cursor.",
                 CleanupContext::Nearby => "Use text near the cursor in supported apps.",
                 CleanupContext::WholeField => {
-                    "Use up to 3,200 characters of the focused field in supported apps."
+                    "Read up to 3,200 characters around the cursor when the field shares text and cursor position with Linux accessibility."
                 }
             },
         );
+        if self.draft.cleanup_context != CleanupContext::Off {
+            help(
+                ui,
+                "On GNOME, the top-bar menu shows whether the last field shared text context.",
+            );
+        }
     }
 
     fn sound_controls(&mut self, ui: &mut Ui) {
         section(ui, "Sound");
         setting_toggle(ui, "Recording chimes", &mut self.draft.sounds);
+        ui.horizontal(|ui| {
+            let label = field_label(ui, "Chime");
+            let chimes = &mut self.draft.chime_set;
+            ComboBox::from_id_salt("chime set")
+                .width(CONTROL_WIDTH)
+                .selected_text(chimes.label())
+                .show_ui(ui, |ui| {
+                    for choice in ChimeSet::ALL {
+                        select_option(ui, chimes, choice, choice.label());
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
         ui.horizontal(|ui| {
             let label = field_label(ui, "Chime volume");
             ui.scope(|ui| {
@@ -891,9 +1044,27 @@ impl Preferences {
                 .on_disabled_hover_text("Raise the volume to preview the chimes.")
                 .clicked()
             {
-                self.sounds.preview(self.draft.sound_volume);
+                self.sounds
+                    .preview(self.draft.chime_set, self.draft.sound_volume);
             }
         });
+    }
+
+    fn startup_row(&mut self, ui: &mut Ui) {
+        let mut enabled = self.start_at_login;
+        setting_toggle(ui, "Start dictation at login", &mut enabled);
+        if enabled != self.start_at_login {
+            match autostart::set_enabled(enabled) {
+                Ok(()) => {
+                    self.start_at_login = enabled;
+                    self.startup_error = None;
+                }
+                Err(error) => self.startup_error = Some(error.to_string()),
+            }
+        }
+        if let Some(error) = &self.startup_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 
     fn microphone_row(&mut self, ui: &mut Ui) {
@@ -986,11 +1157,34 @@ impl Preferences {
 
         divider(ui);
         section(ui, "Recording indicator");
-        let style = INDICATOR_STYLES
+        let custom = custom_color(&self.draft.overlay_custom_color);
+        let style = match self.draft.overlay_color {
+            OverlayColor::Custom => IndicatorStyle::custom(custom),
+            color => *INDICATOR_STYLES
+                .iter()
+                .find(|style| style.color == color)
+                .unwrap_or(&INDICATOR_STYLES[0]),
+        };
+        indicator_preview(ui, style, self.draft.overlay_style);
+        ui.add_space(4.0);
+        ui.label("Animation");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (animation, label, _) in ANIMATIONS {
+                let selected = self.draft.overlay_style == animation;
+                let button =
+                    Button::new(selection_label(label, selected)).min_size(vec2(66.0, ROW_HEIGHT));
+                if select_button(ui, button, label, selected).clicked() {
+                    self.draft.overlay_style = animation;
+                }
+            }
+        });
+        if let Some((_, _, description)) = ANIMATIONS
             .iter()
-            .find(|style| style.color == self.draft.overlay_color)
-            .unwrap_or(&INDICATOR_STYLES[0]);
-        indicator_preview(ui, *style, self.draft.overlay_particles);
+            .find(|(animation, _, _)| *animation == self.draft.overlay_style)
+        {
+            help(ui, description);
+        }
         ui.add_space(4.0);
         ui.label("Indicator color");
         ui.horizontal_wrapped(|ui| {
@@ -1007,15 +1201,28 @@ impl Preferences {
                     self.draft.overlay_color = style.color;
                 }
             }
+            let selected = self.draft.overlay_color == OverlayColor::Custom;
+            let button =
+                Button::new(selection_label("Custom", selected)).min_size(vec2(66.0, ROW_HEIGHT));
+            if select_button(ui, button, "Custom", selected).clicked() {
+                self.draft.overlay_color = OverlayColor::Custom;
+            }
+            let mut picked = custom;
+            let picker = egui::color_picker::color_edit_button_srgba(
+                ui,
+                &mut picked,
+                egui::color_picker::Alpha::Opaque,
+            )
+            .on_hover_text("Pick a custom color");
+            if picker.changed() {
+                self.draft.overlay_color = OverlayColor::Custom;
+                self.draft.overlay_custom_color =
+                    format!("#{:02x}{:02x}{:02x}", picked.r(), picked.g(), picked.b());
+            }
         });
-        setting_toggle(
-            ui,
-            "Expand glow while speaking",
-            &mut self.draft.overlay_particles,
-        );
         help(
             ui,
-            "The glow fills the area just outside the window. It follows the desktop’s animation setting.",
+            "On GNOME the animation follows your voice. It pauses when desktop animations are off.",
         );
         setting_toggle(
             ui,
@@ -1264,6 +1471,9 @@ impl eframe::App for Preferences {
             self.save();
         }
         self.microphones.update();
+        if self.page == Page::General {
+            self.shortcut_check.update(ctx);
+        }
         self.update_manual();
         self.models.update();
         let compact = ctx.screen_rect().width() < COMPACT_WIDTH;
@@ -1294,7 +1504,10 @@ impl eframe::App for Preferences {
                                     Page::General => self.general(ui),
                                     Page::Appearance => self.appearance(ui),
                                     Page::Words => self.words(ui),
-                                    Page::Models => self.models.show(ui),
+                                    Page::Models => self.models.show(ui, &self.saved),
+                                    Page::History => {
+                                        self.history.show(ui, &mut self.draft.save_history)
+                                    }
                                 }
                             });
                         if let Some(focused) = ui.memory(|memory| memory.focused())
@@ -1521,6 +1734,41 @@ struct IndicatorStyle {
     color: OverlayColor,
     label: &'static str,
     stops: &'static [Color32],
+    /// Used when `stops` is empty, for the user's own color.
+    single: Color32,
+}
+
+const ANIMATIONS: [(OverlayStyle, &str, &str); 5] = [
+    (
+        OverlayStyle::Wave,
+        "Wave",
+        "A single wave in a gap along the bottom edge.",
+    ),
+    (
+        OverlayStyle::Silk,
+        "Silk",
+        "Three thin waves cross each other along the bottom edge.",
+    ),
+    (
+        OverlayStyle::Embers,
+        "Embers",
+        "Sparks lift off the bottom edge where your voice is loudest.",
+    ),
+    (
+        OverlayStyle::Pills,
+        "Pills",
+        "A small equaliser just inside the bottom edge.",
+    ),
+    (
+        OverlayStyle::Pulse,
+        "Pulse",
+        "Each syllable sends light around the window’s frame.",
+    ),
+];
+
+fn custom_color(value: &str) -> Color32 {
+    let [red, green, blue] = parse_hex_color(value).unwrap_or([0x80, 0xe2, 0xff]);
+    Color32::from_rgb(red, green, blue)
 }
 
 // Keep these swatches in step with the GNOME indicator.
@@ -1529,21 +1777,25 @@ const INDICATOR_STYLES: [IndicatorStyle; 5] = [
         color: OverlayColor::Ice,
         label: "Ice",
         stops: &[Color32::from_rgb(176, 214, 255)],
+        single: Color32::TRANSPARENT,
     },
     IndicatorStyle {
         color: OverlayColor::Mint,
         label: "Mint",
         stops: &[Color32::from_rgb(155, 245, 191)],
+        single: Color32::TRANSPARENT,
     },
     IndicatorStyle {
         color: OverlayColor::Amber,
         label: "Amber",
         stops: &[Color32::from_rgb(255, 211, 133)],
+        single: Color32::TRANSPARENT,
     },
     IndicatorStyle {
         color: OverlayColor::Orchid,
         label: "Orchid",
         stops: &[Color32::from_rgb(226, 190, 255)],
+        single: Color32::TRANSPARENT,
     },
     IndicatorStyle {
         color: OverlayColor::Rainbow,
@@ -1557,13 +1809,26 @@ const INDICATOR_STYLES: [IndicatorStyle; 5] = [
             Color32::from_rgb(238, 175, 252),
             Color32::from_rgb(255, 154, 174),
         ],
+        single: Color32::TRANSPARENT,
     },
 ];
 
 impl IndicatorStyle {
+    fn custom(color: Color32) -> Self {
+        Self {
+            color: OverlayColor::Custom,
+            label: "Custom",
+            stops: &[],
+            single: color,
+        }
+    }
+
     fn tint(self, position: f32, trace: bool) -> Color32 {
         if trace && self.color == OverlayColor::Ice {
             return Color32::from_rgb(128, 255, 217);
+        }
+        if self.stops.is_empty() {
+            return self.single;
         }
         let last = self.stops.len() - 1;
         let offset = position.clamp(0.0, 1.0) * last as f32;
@@ -1604,7 +1869,7 @@ impl IndicatorStyle {
     }
 }
 
-fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, glow: bool) {
+fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, animation: OverlayStyle) {
     let palette = Palette::for_theme(ui.ctx().theme());
     let height = (ui.clip_rect().height() - 154.0).clamp(90.0, 128.0);
     let (area, _) =
@@ -1623,20 +1888,6 @@ fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, glow: bool) {
         vec2(area.width().min(460.0) * 0.68, height * 0.56),
     );
     let outline = rounded_outline(sample, 7.0);
-    if glow {
-        for (width, opacity) in [
-            (48.0, 0.08),
-            (36.0, 0.12),
-            (26.0, 0.19),
-            (16.0, 0.25),
-            (8.0, 0.34),
-        ] {
-            painter.add(egui::Shape::closed_line(
-                outline.clone(),
-                style.stroke(width * 0.45, opacity * 0.65, false),
-            ));
-        }
-    }
     painter.rect_filled(sample, CornerRadius::same(7), Color32::from_rgb(16, 29, 39));
     painter.add(egui::Shape::closed_line(
         outline.clone(),
@@ -1655,23 +1906,126 @@ fn indicator_preview(ui: &mut Ui, style: IndicatorStyle, glow: bool) {
     }
 
     let span = sample.width() * 0.83;
-    let mut points = Vec::with_capacity(65);
-    let mut reflection = Vec::with_capacity(65);
-    for step in 0..=64 {
-        let progress = step as f32 / 64.0;
-        let x = sample.center().x + span * (progress - 0.5);
-        let envelope = (0.5 - 0.5 * (TAU * progress).cos()).powf(0.9);
-        let carrier = (TAU * (progress * 3.9 + 0.1)).sin();
-        let y = height * 0.1875 * envelope * carrier;
-        points.push(pos2(x, sample.bottom() - y));
-        reflection.push(pos2(x, sample.bottom() + y * 0.57));
+    let wave_points = |cycles: f32, phase: f32, scale: f32| {
+        (0..=64)
+            .map(|step| {
+                let progress = step as f32 / 64.0;
+                let x = sample.center().x + span * (progress - 0.5);
+                let envelope = (0.5 - 0.5 * (TAU * progress).cos()).powf(0.9);
+                let carrier = (TAU * (progress * cycles + phase)).sin();
+                pos2(x, sample.bottom() - height * scale * envelope * carrier)
+            })
+            .collect::<Vec<_>>()
+    };
+    match animation {
+        OverlayStyle::Wave => {
+            let points = wave_points(3.9, 0.1, 0.1875);
+            let reflection = points
+                .iter()
+                .map(|point| {
+                    pos2(
+                        point.x,
+                        sample.bottom() + (sample.bottom() - point.y) * 0.57,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points.clone(),
+                style.stroke(8.0, 0.11, true),
+            ));
+            painter.add(egui::Shape::line(reflection, style.stroke(1.2, 0.47, true)));
+            painter.add(egui::Shape::line(points, style.stroke(2.0, 1.0, true)));
+        }
+        OverlayStyle::Silk => {
+            for (cycles, phase, scale, alpha) in [
+                (1.6, 0.05, 0.17, 1.0),
+                (2.35, 0.4, 0.12, 0.7),
+                (3.2, 0.7, 0.09, 0.5),
+            ] {
+                let points = wave_points(cycles, phase, scale);
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    style.stroke(6.0, 0.10 * alpha, true),
+                ));
+                painter.add(egui::Shape::line(
+                    points,
+                    style.stroke(1.3, 0.9 * alpha, true),
+                ));
+            }
+        }
+        OverlayStyle::Embers => {
+            // A fixed scatter that reads as sparks rising from the bottom edge.
+            for index in 0..26 {
+                let seed = (index as f32 * 12.9898).sin() * 43_758.547;
+                let across = seed.fract().abs();
+                let rise = ((seed * 1.7).fract().abs()).powf(1.6);
+                let loudness = (TAU * (across * 1.3 + 0.2)).sin().abs();
+                let x = sample.left() + sample.width() * (0.06 + 0.88 * across);
+                let y = sample.bottom() - 3.0 - rise * sample.height() * 0.55 * (0.4 + loudness);
+                let fade = (1.0 - rise).powf(1.2);
+                let size = 0.8 + 1.4 * (seed * 3.1).fract().abs();
+                let tint = style.tint(across, true);
+                painter.circle_filled(pos2(x, y), size * 3.0, tint.gamma_multiply(0.14 * fade));
+                painter.circle_filled(pos2(x, y), size, tint.gamma_multiply(0.95 * fade));
+            }
+        }
+        OverlayStyle::Pills => {
+            let count = 13;
+            let gap = (sample.width() * 0.06).min(11.0);
+            let center = pos2(sample.center().x, sample.bottom() - sample.height() * 0.24);
+            let plate = Rect::from_center_size(
+                center,
+                vec2(count as f32 * gap + 12.0, sample.height() * 0.36),
+            );
+            painter.rect_filled(
+                plate,
+                CornerRadius::same((plate.height() / 2.0) as u8),
+                Color32::from_rgba_unmultiplied(8, 11, 15, 160),
+            );
+            for index in 0..count {
+                let offset = index as f32 - (count - 1) as f32 / 2.0;
+                let distance = offset.abs() / ((count - 1) as f32 / 2.0);
+                let level = 0.25 + 0.75 * (1.0 - distance) * (0.6 + 0.4 * (offset * 1.3).cos());
+                let bar = Rect::from_center_size(
+                    center + vec2(offset * gap, 0.0),
+                    vec2(4.0, 3.0 + (plate.height() - 8.0) * level),
+                );
+                painter.rect_filled(
+                    bar,
+                    CornerRadius::same(2),
+                    style.tint(index as f32 / (count - 1) as f32, true),
+                );
+            }
+        }
+        OverlayStyle::Pulse => {
+            // Two bursts of light heading up both sides from the bottom centre.
+            let radius = 7.0;
+            for direction in [1.0_f32, -1.0] {
+                let edge = if direction > 0.0 {
+                    sample.right()
+                } else {
+                    sample.left()
+                };
+                let corner = pos2(edge - direction * radius, sample.bottom() - radius);
+                let mut points = Vec::new();
+                let start = sample.center().x + direction * sample.width() * 0.22;
+                for step in 0..=12 {
+                    let x = start + (corner.x - start) * step as f32 / 12.0;
+                    points.push(pos2(x, sample.bottom()));
+                }
+                for step in 1..=8 {
+                    let angle = TAU * 0.25 * (1.0 - step as f32 / 8.0);
+                    points.push(corner + radius * vec2(direction * angle.cos(), angle.sin()));
+                }
+                points.push(pos2(edge, sample.bottom() - sample.height() * 0.45));
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    style.stroke(7.0, 0.22, true),
+                ));
+                painter.add(egui::Shape::line(points, style.stroke(2.2, 1.0, true)));
+            }
+        }
     }
-    painter.add(egui::Shape::line(
-        points.clone(),
-        style.stroke(8.0, 0.11, true),
-    ));
-    painter.add(egui::Shape::line(reflection, style.stroke(1.2, 0.47, true)));
-    painter.add(egui::Shape::line(points, style.stroke(2.0, 1.0, true)));
 }
 
 fn rounded_outline(rect: Rect, radius: f32) -> Vec<egui::Pos2> {

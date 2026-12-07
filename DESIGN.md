@@ -1,6 +1,6 @@
 # DelphiScribe design
 
-The app should feel like part of the desktop. The focused window gets an ice-blue rim and an aqua trace that responds to speech. The lower trace is the one moving element. The highlighted window is the insertion destination.
+The app should feel like part of the desktop. The focused window gets an ice-blue rim and an aqua trace that responds to speech. The highlighted window is the insertion destination.
 
 - Idle: the window looks normal.
 - Recording: the rim appears immediately. The lower trace follows voice energy and rests flat in silence.
@@ -20,11 +20,12 @@ Use a 180-point rail with labeled navigation icons at standard widths. Below 690
 - Offer explicit light and dark themes. Preview the theme and chimes without saving.
 - Keep one spelling field above a dense list of saved words and phrases. Show focus and keep the row shortcuts visible. Super+Shift+D opens the add form on GNOME. Enter adds a typed spelling or edits a focused row. Delete removes the focused row from the draft.
 - Give entries and suggestions separate actions. Suggest spellings from completed dictation only with user opt-in.
+- Show History in the settings rail. Keep the save toggle, view selector, and deletion confirmation above the time-ordered entries, with one copy action for the chosen text version.
 - Allow Last word, Nearby text, or Whole field as local cleanup context. Keep context off for cleanup by default.
 - Use native controls in the running app as the UI reference and inspect both themes on GNOME.
-- Show the expected download size and local model status beside each model’s action. Require an explicit action to download or replace a model, and show progress while it is running.
+- Label each model by its name and supported use. Show the selection for the saved language and mode, local status, download size, and Download or Update and Remove controls. Move removed files to Trash and show download progress.
 
-The recording accent offers Ice, Mint, Amber, Orchid, and Rainbow. The optional exterior glow responds to speech and leaves the editor unobscured. Respect the system motion preference by showing a steady rim when animations are disabled.
+The recording accent offers Ice, Mint, Amber, Orchid, Rainbow, and a custom color. A custom color derives its rim, glow, and trace from one hex value. On GNOME the indicator has five animations: Wave (the compact lower trace), Silk (three thin crossing strands in the same bottom gap), Embers (sparks that rise inside the lower edge where the voice is loudest), Pills (a small mirrored equaliser just inside the bottom edge), and Pulse (light that runs from the bottom centre around both sides of the rim on each syllable). Keep every animation shallow and softer than the continuous rim so the window content stays readable, and leave nothing moving in silence. Respect the system motion preference by showing a steady rim when animations are disabled.
 
 ## Identity
 

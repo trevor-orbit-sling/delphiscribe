@@ -71,11 +71,15 @@ Exec=delphiscribe settings
 Icon=$app
 Terminal=false
 Categories=Utility;Accessibility;
-Actions=LearnedWords;
+Actions=LearnedWords;History;
 
 [Desktop Action LearnedWords]
 Name=Learned words
 Exec=delphiscribe settings --words
+
+[Desktop Action History]
+Name=History
+Exec=delphiscribe settings --history
 DESKTOP
 
 install -m644 "$repo/platforms/linux/org.delphiscribe.DelphiScribe.Tray.desktop" \

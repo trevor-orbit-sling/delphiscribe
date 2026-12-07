@@ -3,6 +3,7 @@ set -euo pipefail
 position="$(readlink -f -- "${BASH_SOURCE[0]}")"
 prefix="$(cd -- "$(dirname -- "$position")/.." && pwd)"
 resources="$prefix/share/delphiscribe"
+export DELPHISCRIBE_LAUNCHER="${APPIMAGE:-$position}"
 export DELPHISCRIBE_RUNTIME="${DELPHISCRIBE_RUNTIME:-$prefix/lib/delphiscribe/runtime}"
 export LD_LIBRARY_PATH="$DELPHISCRIBE_RUNTIME/transcribe${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

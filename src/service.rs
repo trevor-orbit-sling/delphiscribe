@@ -5,17 +5,22 @@ use std::sync::{
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{OnceCell, mpsc},
+    task::JoinHandle,
+};
 use zbus::{fdo, interface, message::Header};
 
 use crate::{
     audio::Recording,
+    history::{self, History},
     learned, live,
     models::{Engine, Transcript},
+    phrase_cleanup,
     profile::{BrowserContext, BrowserMessage, Profile},
     recovery::Recovery,
     settings::{CleanupContext, Settings},
-    sounds::{Cue, Sounds},
+    sounds::{ChimeSet, Cue, Sounds},
     surrounding,
     vocabulary::Vocabulary,
 };
@@ -37,6 +42,7 @@ struct Active {
     segments: mpsc::UnboundedSender<Vec<f32>>,
     worker: JoinHandle<()>,
     sound_volume: u8,
+    chime_set: ChimeSet,
 }
 
 struct Session {
@@ -47,6 +53,9 @@ struct Session {
     auto_insert: bool,
     pid: u32,
     sender: String,
+    save_history: bool,
+    live_corrections: bool,
+    field: OnceCell<Option<surrounding::Node>>,
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
 }
@@ -58,6 +67,7 @@ struct Progress {
     blocked: bool,
     offered: bool,
     error: Option<anyhow::Error>,
+    context_status: &'static str,
 }
 
 #[derive(Default)]
@@ -67,6 +77,7 @@ struct State {
     browser: Option<BrowserContext>,
     latest_session: Option<Arc<Session>>,
     last: Transcript,
+    completed: String,
     sounds: Sounds,
 }
 
@@ -77,6 +88,8 @@ pub struct DictationService {
     live: bool,
     recovery: Option<Recovery>,
     hotkey: String,
+    toggle_hotkey: Option<String>,
+    peripheral_hotkey: Option<String>,
     device_override: Option<String>,
     settings: Mutex<RuntimeSettings>,
 }
@@ -114,6 +127,8 @@ impl DictationService {
             live,
             recovery: None,
             hotkey,
+            toggle_hotkey: settings.toggle_hotkey.clone(),
+            peripheral_hotkey: settings.peripheral_hotkey.clone(),
             device_override,
             settings: Mutex::new(RuntimeSettings {
                 settings,
@@ -164,7 +179,9 @@ impl DictationService {
             .as_deref()
             .or(settings.device.as_deref());
         let (segments, receiver) = mpsc::unbounded_channel();
-        let audio = if self.live {
+        let live_corrections = self.live && settings.live_corrections;
+        let continuous = self.live && !live_corrections;
+        let audio = if continuous {
             Recording::start_live(device, segments.clone())?
         } else if settings.auto_insert {
             Recording::start_with_segments(device, Some(segments.clone()))?
@@ -181,6 +198,9 @@ impl DictationService {
             auto_insert: settings.auto_insert,
             pid,
             sender: sender.to_owned(),
+            save_history: settings.save_history,
+            live_corrections,
+            field: OnceCell::new(),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
         });
@@ -189,13 +209,14 @@ impl DictationService {
         } else {
             0
         };
+        let chime_set = settings.chime_set;
         if sound_volume > 0 {
-            state.sounds.play(Cue::Start, sound_volume);
+            state.sounds.play(Cue::Start, chime_set, sound_volume);
         }
         let engine = Arc::clone(&self.engine);
         let work_session = Arc::clone(&session);
         let recovery = self.recovery.as_ref().map(Recovery::start_session);
-        let worker = if self.live {
+        let worker = if continuous {
             tokio::task::spawn_blocking(move || {
                 process_live(
                     engine,
@@ -223,6 +244,7 @@ impl DictationService {
             segments,
             worker,
             sound_volume,
+            chime_set,
         }));
         Ok((token, profile.name().into()))
     }
@@ -254,6 +276,15 @@ impl DictationService {
         }
         (std::mem::take(&mut progress.pending), safe)
     }
+
+    fn owned_session(&self, token: u64, sender: &str) -> Option<Arc<Session>> {
+        let session = self.state.lock().unwrap().latest_session.clone()?;
+        (session.token == token
+            && !sender.is_empty()
+            && session.sender == sender
+            && !session.cancelled.load(Ordering::Relaxed))
+        .then_some(session)
+    }
 }
 
 #[interface(name = "org.delphiscribe.DelphiScribe")]
@@ -262,21 +293,19 @@ impl DictationService {
         &self.hotkey
     }
 
-    fn toggle_shortcut(&self) -> String {
-        self.settings
-            .lock()
-            .unwrap()
-            .settings
-            .toggle_hotkey
-            .clone()
-            .unwrap_or_default()
+    fn toggle_shortcut(&self) -> &str {
+        self.toggle_hotkey.as_deref().unwrap_or_default()
+    }
+
+    fn peripheral_shortcut(&self) -> &str {
+        self.peripheral_hotkey.as_deref().unwrap_or_default()
     }
 
     fn start(&self, app: &str, window: u64) -> fdo::Result<(u64, String)> {
         self.start_recording(app, window, 0, "").map_err(failed)
     }
 
-    fn start_with_context(
+    async fn start_with_context(
         &self,
         app: &str,
         window: u64,
@@ -287,8 +316,16 @@ impl DictationService {
             .sender()
             .map(|name| name.as_str())
             .unwrap_or_default();
-        self.start_recording(app, window, pid, sender)
-            .map_err(failed)
+        let started = self
+            .start_recording(app, window, pid, sender)
+            .map_err(failed)?;
+        if let Some(session) = self.owned_session(started.0, sender) {
+            session
+                .field
+                .get_or_init(|| surrounding::focused_field(pid))
+                .await;
+        }
+        Ok(started)
     }
 
     fn next(&self, token: u64, window: u64) -> (String, bool) {
@@ -320,6 +357,48 @@ impl DictationService {
         })
     }
 
+    async fn verify_original_field(
+        &self,
+        token: u64,
+        window: u64,
+        #[zbus(header)] header: Header<'_>,
+    ) -> bool {
+        let sender = header
+            .sender()
+            .map(|name| name.as_str())
+            .unwrap_or_default();
+        let Some(session) = self.owned_session(token, sender) else {
+            return false;
+        };
+        let Some(Some(field)) = session.field.get() else {
+            return false;
+        };
+        window == session.window
+            && surrounding::focused_field(session.pid).await.as_ref() == Some(field)
+            && self.check_destination(token, window)
+    }
+
+    fn session_transcript(&self, token: u64, #[zbus(header)] header: Header<'_>) -> String {
+        let sender = header
+            .sender()
+            .map(|name| name.as_str())
+            .unwrap_or_default();
+        self.owned_session(token, sender)
+            .map_or_else(String::new, |session| {
+                session.progress.lock().unwrap().transcript.text.clone()
+            })
+    }
+
+    fn text_context_status(&self, token: u64, #[zbus(header)] header: Header<'_>) -> &str {
+        let sender = header
+            .sender()
+            .map(|name| name.as_str())
+            .unwrap_or_default();
+        self.owned_session(token, sender).map_or("", |session| {
+            session.progress.lock().unwrap().context_status
+        })
+    }
+
     async fn preceding_text(&self, pid: u32, #[zbus(header)] header: Header<'_>) -> (String, bool) {
         let sender = header
             .sender()
@@ -338,7 +417,8 @@ impl DictationService {
             return (String::new(), false);
         }
         // Spacing only needs the characters immediately left of the insertion point.
-        match surrounding::read(pid, 4, false).await {
+        let field = session.field.get().and_then(Option::as_ref);
+        match surrounding::read(pid, 4, false, field).await {
             Some(text) if available() => (text, true),
             _ => (String::new(), false),
         }
@@ -365,6 +445,7 @@ impl DictationService {
             segments,
             worker,
             sound_volume,
+            chime_set,
         } = active;
         let capture = tokio::task::spawn_blocking(move || audio.finish())
             .await
@@ -375,7 +456,7 @@ impl DictationService {
                 .lock()
                 .unwrap()
                 .sounds
-                .play(Cue::Stop, sound_volume);
+                .play(Cue::Stop, chime_set, sound_volume);
         }
         let capture_error = match capture {
             Ok(capture) => {
@@ -388,25 +469,43 @@ impl DictationService {
         };
         drop(segments);
         let worker_error = worker.await.err();
-        let mut state = self.state.lock().unwrap();
-        state.operation = Operation::Idle;
-        if session.cancelled.load(Ordering::Relaxed) {
-            return Ok((String::new(), false));
-        }
-        let result = Self::take_pending(&mut state, &session, window);
-        let progress = session.progress.lock().unwrap();
-        if !progress.transcript.raw.is_empty() {
-            state.last = progress.transcript.clone();
-        }
-        if progress.transcript.raw.is_empty() {
-            if let Some(error) = capture_error.as_ref().or(progress.error.as_ref()) {
-                return Err(failed(error));
+        let (result, entry) = {
+            let mut state = self.state.lock().unwrap();
+            state.operation = Operation::Idle;
+            if session.cancelled.load(Ordering::Relaxed) {
+                return Ok((String::new(), false));
             }
-            if let Some(error) = worker_error {
-                return Err(failed(error));
+            let result = Self::take_pending(&mut state, &session, window);
+            let progress = session.progress.lock().unwrap();
+            let transcript = &progress.transcript;
+            if transcript.raw.is_empty() {
+                if let Some(error) = capture_error.as_ref().or(progress.error.as_ref()) {
+                    return Err(failed(error));
+                }
+                if let Some(error) = worker_error {
+                    return Err(failed(error));
+                }
+                (result, None)
+            } else {
+                if let Some(error) = capture_error {
+                    eprintln!("Microphone capture ended early ({error:#}).");
+                }
+                state.last = transcript.clone();
+                state.completed.clone_from(&transcript.text);
+                let entry = session
+                    .save_history
+                    .then(|| history::Entry::new(transcript.raw.clone(), transcript.text.clone()));
+                (result, entry)
             }
-        } else if let Some(error) = capture_error {
-            eprintln!("Microphone capture ended early ({error:#}).");
+        };
+        if let Some(entry) = entry {
+            let saved = tokio::task::spawn_blocking(|| History::new()?.save_if_enabled(entry))
+                .await
+                .context("Run history checkpoint")
+                .and_then(|result| result);
+            if let Err(error) = saved {
+                eprintln!("Couldn’t save dictation history ({error:#}).");
+            }
         }
         Ok(result)
     }
@@ -455,6 +554,23 @@ impl DictationService {
             }
         }
         transcript_text(&state.last, raw).to_owned()
+    }
+
+    async fn completed_text(&self) -> fdo::Result<String> {
+        let completed = self.state.lock().unwrap().completed.clone();
+        if !completed.is_empty() {
+            return Ok(completed);
+        }
+        tokio::task::spawn_blocking(|| -> Result<String> {
+            Ok(History::new()?
+                .read()?
+                .into_iter()
+                .next()
+                .map_or_else(String::new, |entry| entry.formatted))
+        })
+        .await
+        .map_err(failed)?
+        .map_err(failed)
     }
 
     fn browser_context(&self, category: &str, token: &str) -> fdo::Result<()> {
@@ -610,10 +726,27 @@ async fn process_segments(
     cleanup_available: bool,
     recovery: Option<Recovery>,
 ) {
-    let editor_context = if cleanup_available && session.profile != Profile::Literal {
-        cleanup_context(session.pid, settings.cleanup_context).await
+    let requested = cleanup_available
+        && session.profile != Profile::Literal
+        && settings.cleanup_context != CleanupContext::Off;
+    let editor_context = if requested {
+        match session
+            .field
+            .get_or_init(|| surrounding::focused_field(session.pid))
+            .await
+        {
+            Some(field) => cleanup_context(session.pid, settings.cleanup_context, field).await,
+            None => None,
+        }
     } else {
         None
+    };
+    session.progress.lock().unwrap().context_status = if !requested {
+        "skipped"
+    } else if editor_context.is_some() {
+        "available"
+    } else {
+        "unavailable"
     };
     while let Some(samples) = segments.recv().await {
         if session.cancelled.load(Ordering::Relaxed) {
@@ -623,13 +756,13 @@ async fn process_segments(
             .clone()
             .filter(|_| !session.progress.lock().unwrap().blocked);
         let engine = Arc::clone(&engine);
-        let vocabulary = Arc::clone(&vocabulary);
+        let phrase_vocabulary = Arc::clone(&vocabulary);
         let profile = session.profile;
         let result = tokio::task::spawn_blocking(move || {
             engine
                 .lock()
                 .unwrap()
-                .run(&samples, profile, &vocabulary, context.as_deref())
+                .run(&samples, profile, &phrase_vocabulary, context.as_deref())
         })
         .await
         .context("process phrase")
@@ -639,7 +772,11 @@ async fn process_segments(
         }
         let mut progress = session.progress.lock().unwrap();
         match result {
-            Ok(result) if !result.raw.is_empty() => {
+            Ok(mut result) if !result.raw.is_empty() => {
+                if session.live_corrections {
+                    let phrase = phrase_cleanup::correct(&result.raw);
+                    result.text = vocabulary.apply(&phrase);
+                }
                 eprintln!(
                     "{}: ASR {} ms, cleanup {} ms",
                     profile.name(),
@@ -686,16 +823,20 @@ fn save_checkpoint(checkpoint: Option<(&Recovery, Transcript)>) {
     }
 }
 
-async fn cleanup_context(pid: u32, scope: CleanupContext) -> Option<String> {
+async fn cleanup_context(
+    pid: u32,
+    scope: CleanupContext,
+    field: &surrounding::Node,
+) -> Option<String> {
     match scope {
         CleanupContext::Off => None,
-        CleanupContext::LastWord => surrounding::read(pid, 80, false)
+        CleanupContext::LastWord => surrounding::read(pid, 80, false, Some(field))
             .await?
             .split_whitespace()
             .next_back()
             .map(str::to_owned),
-        CleanupContext::Nearby => surrounding::read(pid, 240, false).await,
-        CleanupContext::WholeField => surrounding::read(pid, 3200, true).await,
+        CleanupContext::Nearby => surrounding::read(pid, 240, false, Some(field)).await,
+        CleanupContext::WholeField => surrounding::read(pid, 3200, true, Some(field)).await,
     }
 }
 
@@ -764,6 +905,9 @@ mod tests {
             auto_insert: true,
             pid: 0,
             sender: String::new(),
+            save_history: false,
+            live_corrections: false,
+            field: OnceCell::new(),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
         };

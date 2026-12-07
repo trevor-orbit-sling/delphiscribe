@@ -182,7 +182,7 @@ impl Normalizer {
         let runtime = tempfile::Builder::new().prefix("delphiscribe-").tempdir()?;
         let socket = runtime.path().join("cleanup.sock");
         let binary = binary.canonicalize().context("locate llama-server")?;
-        let model = model.canonicalize().context("locate S1-mini model")?;
+        let model = model.canonicalize().context("locate cleanup model")?;
         let log = File::create(runtime.path().join("cleanup.log"))?;
         let http = Client::builder()
             .unix_socket(socket.as_path())
@@ -213,7 +213,7 @@ impl Normalizer {
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
-            .context("start the local S1-mini worker")?;
+            .context("start the local cleanup worker")?;
         let mut normalizer = Self {
             child,
             http,
@@ -235,13 +235,13 @@ impl Normalizer {
                     std::fs::read_to_string(normalizer._runtime.path().join("cleanup.log"))
                         .unwrap_or_default();
                 let tail = details.lines().rev().take(8).collect::<Vec<_>>();
-                bail!("S1-mini worker failed to start: {}", tail.join(" | "));
+                bail!("Cleanup worker failed to start: {}", tail.join(" | "));
             }
             thread::sleep(Duration::from_millis(50));
         }
         normalizer
             .normalize("warm up the local model", Profile::Clean, None)
-            .context("warm S1-mini cleanup")?;
+            .context("warm the cleanup model")?;
         Ok(normalizer)
     }
 

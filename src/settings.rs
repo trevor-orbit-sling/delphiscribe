@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::profile::Profile;
+use crate::{profile::Profile, sounds::ChimeSet};
 
 pub const MAX_CUSTOM_WORDS: usize = 128;
 pub const MAX_CUSTOM_WORD_LENGTH: usize = 100;
@@ -31,7 +31,21 @@ pub enum OverlayColor {
     Amber,
     Orchid,
     Rainbow,
+    Custom,
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayStyle {
+    #[default]
+    Wave,
+    Silk,
+    Embers,
+    Pills,
+    Pulse,
+}
+
+pub const DEFAULT_CUSTOM_COLOR: &str = "#80e2ff";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,14 +62,18 @@ pub enum CleanupContext {
 pub enum DictationLanguage {
     #[default]
     English,
+    AustralianEnglish,
+    NewZealandEnglish,
     Spanish,
     French,
     TaiwanMandarin,
 }
 
 impl DictationLanguage {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::English,
+        Self::AustralianEnglish,
+        Self::NewZealandEnglish,
         Self::Spanish,
         Self::French,
         Self::TaiwanMandarin,
@@ -64,6 +82,8 @@ impl DictationLanguage {
     pub fn label(self) -> &'static str {
         match self {
             Self::English => "English",
+            Self::AustralianEnglish => "English (Australia)",
+            Self::NewZealandEnglish => "English (New Zealand)",
             Self::Spanish => "Spanish",
             Self::French => "French",
             Self::TaiwanMandarin => "Mandarin (Traditional)",
@@ -72,11 +92,19 @@ impl DictationLanguage {
 
     pub fn code(self) -> &'static str {
         match self {
-            Self::English => "en",
+            Self::English | Self::AustralianEnglish | Self::NewZealandEnglish => "en",
             Self::Spanish => "es",
             Self::French => "fr",
             Self::TaiwanMandarin => "zh",
         }
+    }
+
+    pub fn is_english(self) -> bool {
+        self.code() == "en"
+    }
+
+    pub fn supports_live(self) -> bool {
+        matches!(self, Self::English | Self::AustralianEnglish)
     }
 }
 
@@ -92,17 +120,23 @@ pub struct CustomWord {
 pub struct Settings {
     pub hotkey: String,
     pub toggle_hotkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peripheral_hotkey: Option<String>,
     pub language: DictationLanguage,
     pub device: Option<String>,
     pub profile: Option<Profile>,
     pub cleanup_context: CleanupContext,
     pub live_english: bool,
+    pub live_corrections: bool,
     pub auto_insert: bool,
+    pub save_history: bool,
     pub sounds: bool,
+    pub chime_set: ChimeSet,
     pub sound_volume: u8,
     pub theme: Theme,
     pub overlay_color: OverlayColor,
-    pub overlay_particles: bool,
+    pub overlay_custom_color: String,
+    pub overlay_style: OverlayStyle,
     pub live_feedback: bool,
     pub suggest_words: bool,
     pub custom_words: Vec<CustomWord>,
@@ -113,17 +147,22 @@ impl Default for Settings {
         Self {
             hotkey: "F8".into(),
             toggle_hotkey: None,
+            peripheral_hotkey: None,
             language: DictationLanguage::English,
             device: None,
             profile: None,
             cleanup_context: CleanupContext::Off,
             live_english: false,
+            live_corrections: false,
             auto_insert: true,
+            save_history: false,
             sounds: true,
+            chime_set: ChimeSet::CabinCall,
             sound_volume: 55,
             theme: Theme::System,
             overlay_color: OverlayColor::Ice,
-            overlay_particles: false,
+            overlay_custom_color: DEFAULT_CUSTOM_COLOR.into(),
+            overlay_style: OverlayStyle::Wave,
             live_feedback: true,
             suggest_words: false,
             custom_words: Vec::new(),
@@ -132,13 +171,16 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn path() -> Result<PathBuf> {
-        let config = env::var_os("XDG_CONFIG_HOME")
+    pub fn config_directory() -> Result<PathBuf> {
+        env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .context("Find the user configuration folder")?;
-        Ok(config.join("delphiscribe/settings.json"))
+            .context("Find the user configuration folder")
+    }
+
+    pub fn path() -> Result<PathBuf> {
+        Ok(Self::config_directory()?.join("delphiscribe/settings.json"))
     }
 
     pub fn load() -> Result<Self> {
@@ -149,10 +191,20 @@ impl Settings {
         self.save_to(&Self::path()?)
     }
 
+    pub fn same_shortcuts(&self, other: &Self) -> bool {
+        self.hotkey == other.hotkey
+            && self.toggle_hotkey == other.toggle_hotkey
+            && self.peripheral_hotkey == other.peripheral_hotkey
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.live_english || self.language == DictationLanguage::English,
-            "Choose Standard dictation for Spanish, French, or Mandarin."
+            parse_hex_color(&self.overlay_custom_color).is_some(),
+            "Choose a custom color like #80e2ff."
+        );
+        ensure!(
+            !self.live_english || self.language.supports_live(),
+            "Choose Standard dictation for this language."
         );
         ensure!(valid_value(&self.hotkey, 100), "Choose a valid shortcut.");
         if let Some(toggle) = &self.toggle_hotkey {
@@ -163,6 +215,20 @@ impl Settings {
             ensure!(
                 !self.hotkey.eq_ignore_ascii_case(toggle),
                 "Choose different keys for hold-to-talk and start/stop."
+            );
+        }
+        if let Some(peripheral) = &self.peripheral_hotkey {
+            ensure!(
+                valid_value(peripheral, 100),
+                "Choose a valid peripheral shortcut."
+            );
+            ensure!(
+                !peripheral.eq_ignore_ascii_case(&self.hotkey)
+                    && !self
+                        .toggle_hotkey
+                        .as_deref()
+                        .is_some_and(|toggle| peripheral.eq_ignore_ascii_case(toggle)),
+                "Choose a different key for the peripheral shortcut."
             );
         }
         if let Some(device) = &self.device {
@@ -210,7 +276,15 @@ impl Settings {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error).context("Read settings"),
         };
-        let settings: Self = serde_json::from_slice(&bytes).context("Read settings JSON")?;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&bytes).context("Read settings JSON")?;
+        // Older versions stored a single glow toggle. Embers is its replacement.
+        let legacy_glow = raw.get("overlay_style").is_none()
+            && raw.get("overlay_particles") == Some(&serde_json::Value::Bool(true));
+        let mut settings: Self = serde_json::from_value(raw).context("Read settings JSON")?;
+        if legacy_glow {
+            settings.overlay_style = OverlayStyle::Embers;
+        }
         settings.validate()?;
         Ok(settings)
     }
@@ -228,6 +302,16 @@ impl Settings {
     }
 }
 
+/// Parses `#rrggbb` into its red, green and blue bytes.
+pub fn parse_hex_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
 fn valid_value(value: &str, max_length: usize) -> bool {
     !value.is_empty()
         && value == value.trim()
@@ -240,6 +324,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn taiwan_mandarin_settings_keep_the_language_and_shortcut() -> Result<()> {
+        let settings: Settings =
+            serde_json::from_str(r#"{"language":"taiwan_mandarin","hotkey":"Pause"}"#)?;
+        settings.validate()?;
+        assert_eq!(settings.language, DictationLanguage::TaiwanMandarin);
+        assert_eq!(settings.hotkey, "Pause");
+        Ok(())
+    }
+
+    #[test]
+    fn the_old_glow_toggle_becomes_embers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("settings.json");
+        fs::write(&path, r#"{"overlay_particles":true}"#)?;
+        assert_eq!(
+            Settings::load_from(&path)?.overlay_style,
+            OverlayStyle::Embers
+        );
+        fs::write(
+            &path,
+            r#"{"overlay_particles":true,"overlay_style":"silk"}"#,
+        )?;
+        assert_eq!(
+            Settings::load_from(&path)?.overlay_style,
+            OverlayStyle::Silk
+        );
+        fs::write(&path, r#"{"overlay_particles":false}"#)?;
+        assert_eq!(
+            Settings::load_from(&path)?.overlay_style,
+            OverlayStyle::Wave
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_colors_must_be_six_digit_hex() {
+        assert_eq!(parse_hex_color("#80E2ff"), Some([0x80, 0xe2, 0xff]));
+        for bad in ["80e2ff", "#80e2f", "#80e2fg", "#80e2ff0", ""] {
+            assert_eq!(parse_hex_color(bad), None, "{bad}");
+        }
+        let settings = Settings {
+            overlay_custom_color: "red".into(),
+            ..Settings::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
     fn configuration_round_trips_and_an_invalid_save_preserves_it() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("delphiscribe").join("settings.json");
@@ -247,10 +379,12 @@ mod tests {
 
         let mut settings = Settings {
             theme: Theme::Dark,
-            overlay_color: OverlayColor::Rainbow,
-            overlay_particles: true,
+            overlay_color: OverlayColor::Custom,
+            overlay_custom_color: "#ff8800".into(),
+            overlay_style: OverlayStyle::Pulse,
             sounds: false,
             auto_insert: false,
+            peripheral_hotkey: Some("F13".into()),
             custom_words: vec![CustomWord {
                 word: "DelphiScribe".into(),
                 heard_as: Some("Delphi scribe".into()),
@@ -259,6 +393,13 @@ mod tests {
         };
         settings.save_to(&path)?;
         assert_eq!(Settings::load_from(&path)?, settings);
+
+        settings.toggle_hotkey = Some("F9".into());
+        for key in ["f8", "f9"] {
+            settings.peripheral_hotkey = Some(key.into());
+            assert!(settings.save_to(&path).is_err());
+        }
+        settings.peripheral_hotkey = Some("F13".into());
 
         settings.custom_words.push(CustomWord {
             word: "Delphi Scribe".into(),

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::{process::Command, time::sleep};
 
+use crate::settings::DictationLanguage;
+
 #[derive(Clone, Copy)]
 pub struct ModelFile {
     pub title: &'static str,
@@ -28,8 +30,8 @@ pub struct Download {
 }
 
 pub const LIVE: ModelFile = ModelFile {
-    title: "Live English",
-    description: "Parakeet Unified English · Inserts stable words as you speak",
+    title: "Parakeet Unified English",
+    description: "Live English · Inserts words as you speak",
     filename: "parakeet-unified-en-0.6b-Q4_K_M.gguf",
     download: Some(Download {
         url: "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b175ace04f5a89d379c79e2518c0d065b25/parakeet-unified-en-0.6b-Q4_K_M.gguf",
@@ -39,8 +41,8 @@ pub const LIVE: ModelFile = ModelFile {
 };
 
 pub const STANDARD: ModelFile = ModelFile {
-    title: "Standard dictation",
-    description: "Cohere Transcribe · Multilingual dictation by phrase",
+    title: "Cohere Transcribe",
+    description: "Standard · English, Spanish, French, and Mandarin",
     filename: "cohere-transcribe-03-2026-Q4_K_M.gguf",
     download: Some(Download {
         url: "https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/resolve/7353b6040bdc1be9e5a3823d99d5fe12afe88264/cohere-transcribe-03-2026-Q4_K_M.gguf",
@@ -49,16 +51,9 @@ pub const STANDARD: ModelFile = ModelFile {
     }),
 };
 
-pub const CLEANUP: ModelFile = ModelFile {
-    title: "Standard cleanup",
-    description: "English punctuation and formatting",
-    filename: "s1-mini-q4_k_m.gguf",
-    download: None,
-};
-
 pub const TAIWAN: ModelFile = ModelFile {
-    title: "Taiwan Mandarin",
-    description: "Qwen3-ASR 0.6B · Used for Mandarin when installed",
+    title: "Qwen3-ASR 0.6B",
+    description: "Standard · Preferred for Mandarin (Traditional)",
     filename: "Qwen3-ASR-0.6B-Q4_K_M.gguf",
     download: Some(Download {
         url: "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf",
@@ -67,13 +62,46 @@ pub const TAIWAN: ModelFile = ModelFile {
     }),
 };
 
-pub const CATALOG: [ModelFile; 4] = [LIVE, STANDARD, TAIWAN, CLEANUP];
+pub const WATTLE: ModelFile = ModelFile {
+    title: "Wattle",
+    description: "Standard · Australian English · Experimental",
+    filename: "wattle-en-au-Q4_K_M.gguf",
+    download: None,
+};
+
+pub const QUISPERX: ModelFile = ModelFile {
+    title: "QuisperX Medium",
+    description: "Standard · New Zealand English · Noncommercial weights",
+    filename: "quisperx-medium-Q8_0.gguf",
+    download: None,
+};
+
+pub const CATALOG: [ModelFile; 5] = [LIVE, STANDARD, WATTLE, QUISPERX, TAIWAN];
+
+pub fn dictation_model(dir: &Path, live: bool, language: DictationLanguage) -> ModelFile {
+    if live {
+        LIVE
+    } else {
+        let regional = match language {
+            DictationLanguage::AustralianEnglish => WATTLE,
+            DictationLanguage::NewZealandEnglish => QUISPERX,
+            DictationLanguage::TaiwanMandarin => TAIWAN,
+            _ => return STANDARD,
+        };
+        if dir.join(regional.filename).is_file() {
+            regional
+        } else {
+            STANDARD
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Status {
     Missing,
     Current,
     Local,
+    BrokenLink,
 }
 
 pub fn directory() -> Result<PathBuf> {
@@ -89,7 +117,13 @@ pub fn inspect(dir: &Path, model: ModelFile) -> Result<Status> {
     let path = dir.join(model.filename);
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Status::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(if path.is_symlink() {
+                Status::BrokenLink
+            } else {
+                Status::Missing
+            });
+        }
         Err(error) => return Err(error).context("Read installed model"),
     };
     ensure!(
@@ -116,6 +150,39 @@ pub enum Progress {
     Verifying,
 }
 
+fn lock_model_folder(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".download.lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .context("Another model operation is running. Try again when it finishes")?;
+    Ok(lock)
+}
+
+pub fn remove(dir: &Path, model: ModelFile) -> Result<()> {
+    let _lock = lock_model_folder(dir)?;
+    let path = dir.join(model.filename);
+    let file = path.symlink_metadata().context("Find the model file")?;
+    ensure!(
+        file.is_file() || file.is_symlink(),
+        "The model path is not a file"
+    );
+    let result = std::process::Command::new("gio")
+        .args(["trash", "--"])
+        .arg(path)
+        .output()
+        .context("Open the desktop Trash with gio")?;
+    ensure!(
+        result.status.success(),
+        "Could not move the model to Trash. {}",
+        String::from_utf8_lossy(&result.stderr).trim(),
+    );
+    Ok(())
+}
+
 pub async fn install(
     dir: &Path,
     model: ModelFile,
@@ -125,14 +192,7 @@ pub async fn install(
 ) -> Result<()> {
     let download = model.download.context("This model is installed manually")?;
     fs::create_dir_all(dir).context("Create the model folder")?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".download.lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .context("A model download is already running. Try again when it finishes")?;
+    let _lock = lock_model_folder(dir)?;
     let destination = dir.join(model.filename);
     match destination.symlink_metadata() {
         Ok(existing) if update => {
@@ -240,6 +300,34 @@ mod tests {
         bytes: 3,
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
+
+    #[test]
+    fn regional_english_uses_the_matching_model_when_installed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (language, model) in [
+            (DictationLanguage::AustralianEnglish, WATTLE),
+            (DictationLanguage::NewZealandEnglish, QUISPERX),
+        ] {
+            assert_eq!(
+                dictation_model(dir.path(), false, language).filename,
+                STANDARD.filename
+            );
+            fs::write(dir.path().join(model.filename), b"model fixture")?;
+            assert_eq!(
+                dictation_model(dir.path(), false, language).filename,
+                model.filename
+            );
+        }
+        assert_eq!(
+            dictation_model(dir.path(), true, DictationLanguage::AustralianEnglish).filename,
+            LIVE.filename
+        );
+        assert_eq!(
+            dictation_model(dir.path(), false, DictationLanguage::English).filename,
+            STANDARD.filename
+        );
+        Ok(())
+    }
 
     #[test]
     fn verification_and_cancellation_preserve_an_existing_model() -> Result<()> {

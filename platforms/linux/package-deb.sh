@@ -43,7 +43,7 @@ Maintainer: DelphiScribe <trevor-orbit-sling@users.noreply.github.com>
 Section: sound
 Priority: optional
 Installed-Size: $installed_size
-Depends: bash, libc6 (>= $glibc_min), libgcc-s1, libstdc++6, libgomp1, libssl3t64 | libssl3, libegl1, libwayland-client0, libxkbcommon0, pulseaudio-utils, ca-certificates, curl
+Depends: bash, libc6 (>= $glibc_min), libgcc-s1, libstdc++6, libgomp1, libssl3t64 | libssl3, libegl1, libwayland-client0, libxkbcommon0, libglib2.0-bin, pulseaudio-utils, ca-certificates, curl
 Suggests: gnome-shell, libvulkan1, jq
 Homepage: https://github.com/trevor-orbit-sling/delphiscribe
 Description: Local-first desktop dictation

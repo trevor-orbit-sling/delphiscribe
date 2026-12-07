@@ -12,6 +12,18 @@ The menu shows when the local model is ready. Choose a **Recording Color** and t
 
 Text inserts into the original focused field. If you move to another window or an editor refuses input, select **Copy Last Dictation** in the menu. The latest text stays in memory until you quit or replace it with a new dictation. Automatic insertion uses direct text events or the focused field’s accessibility interface. Terminal insertion accepts printable text and leaves the command waiting for manual submission.
 
+## Verbose diagnostics
+
+Turn on **Verbose Diagnostics** in the menu bar, then run this in Terminal before reproducing the issue.
+
+```sh
+log stream --style compact --predicate 'subsystem == "io.delphiscribe.desktop" AND category == "dictation"'
+```
+
+Compare a dictation in TextEdit with one in the affected editor. The log shows the target app and accessibility roles, focus checks, accessibility write results, and whether DelphiScribe dispatched Unicode events or made the transcript available for recovery. A Unicode dispatch records that DelphiScribe posted the events. The editor may still refuse them.
+
+For decoder startup problems, choose **Reload Engine** after enabling diagnostics. DelphiScribe reports whether the decoder wrote to stderr and the amount it read, up to 64 KiB. The log excludes raw stderr, dictated text, editor contents, clipboard contents, and file paths. The toggle is off by default and remembers your choice. Turn it off when you finish testing.
+
 ## Package locally
 
 Build or obtain the matching `delphiscribe-engine` companion and extract the pinned Darwin `transcribe.cpp` runtime. On a Mac with the Xcode command-line tools:

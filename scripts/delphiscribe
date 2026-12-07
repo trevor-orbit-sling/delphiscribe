@@ -2,6 +2,7 @@
 set -euo pipefail
 script="$(readlink -f -- "${BASH_SOURCE[0]}")"
 root="$(cd -- "$(dirname -- "$script")/.." && pwd)"
+export DELPHISCRIBE_LAUNCHER="$script"
 export DELPHISCRIBE_RUNTIME="${DELPHISCRIBE_RUNTIME:-$root/.runtime}"
 export LD_LIBRARY_PATH="$DELPHISCRIBE_RUNTIME/transcribe${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$root/target/release/delphiscribe" "$@"

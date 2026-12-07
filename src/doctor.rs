@@ -14,7 +14,11 @@ use zbus::{
     zvariant::OwnedValue,
 };
 
-use crate::{service, settings::Settings};
+use crate::{
+    service,
+    settings::Settings,
+    shortcuts::{self, Agreement},
+};
 
 const CHECK_BUDGET: Duration = Duration::from_secs(2);
 const GNOME_SHELL: &str = "org.gnome.Shell";
@@ -694,6 +698,43 @@ fn installed_extension_version(directory: &str) -> Option<u64> {
     manifest.get("version")?.as_u64()
 }
 
+async fn report_shortcuts(bus: &SessionBus) {
+    let running = match shortcuts::read(&bus.connection).await {
+        Ok(Some(running)) => running,
+        Ok(None) => return,
+        Err(_) => {
+            println!("Shortcuts       Couldn’t read the running daemon’s shortcuts.");
+            return;
+        }
+    };
+    println!("Shortcuts       {}", running.summary());
+    let Ok(saved) = Settings::load() else {
+        println!("                Couldn’t compare with the saved settings.");
+        return;
+    };
+    match running.compare(&saved) {
+        Agreement::Matches => println!("                Matches saved settings."),
+        Agreement::Unverified => {
+            println!(
+                "                Some recording shortcuts could not be verified against saved settings."
+            );
+        }
+        Agreement::Differs => {
+            println!(
+                "                Saved shortcuts differ. {}",
+                shortcuts::summary(
+                    &saved.hotkey,
+                    Some(saved.toggle_hotkey.as_deref().unwrap_or_default()),
+                    saved.peripheral_hotkey.as_deref(),
+                ),
+            );
+            println!(
+                "                Restart dictation to apply them. A --hotkey override takes precedence."
+            );
+        }
+    }
+}
+
 pub async fn run() {
     let hints = SessionHints::from_env();
     let (logged_session, bus) = tokio::join!(graphical_session(&hints), SessionBus::open());
@@ -705,6 +746,9 @@ pub async fn run() {
     println!("Desktop         {} ({})", desktop.label(), server.label());
 
     report_adapter(server, &desktop, bus.as_ref()).await;
+    if let Some(bus) = bus.as_ref().filter(|bus| bus.has(service::NAME)) {
+        report_shortcuts(bus).await;
+    }
     if server == DisplayServer::Wayland {
         report_wayland(&desktop).await;
         if let Some(bus) = bus.as_ref() {

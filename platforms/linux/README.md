@@ -12,7 +12,7 @@ Open **DelphiScribe** from your app menu or double-click the AppImage. To run ex
 
 The GNOME top-bar icon opens Settings or Learned words. On KDE Plasma, use **DelphiScribe Tray** from the launcher or run `delphiscribe tray` to add the icon to the system tray.
 
-The application looks for models under `$XDG_DATA_HOME/delphiscribe/models`, usually `~/.local/share/delphiscribe/models`. Model weights are separate downloads. For Standard dictation or custom weights, see the project’s [model instructions](https://github.com/trevor-orbit-sling/delphiscribe#models). Recording requires the host’s PulseAudio-compatible server and `parec`. Sound cues use `paplay`. Both tools are in `pulseaudio-utils`.
+The application looks for models under `$XDG_DATA_HOME/delphiscribe/models`, usually `~/.local/share/delphiscribe/models`. Model weights are separate downloads. For Standard dictation or custom weights, see the [settings guide](../../docs/settings.html). Recording requires the host’s PulseAudio-compatible server and `parec`. Sound cues use `paplay`. Both tools are in `pulseaudio-utils`.
 
 Open **Settings manual** in the app for mode, sound, appearance, learned words and transcript recovery. The manual works offline. Debian and RPM installations also include the browser companion in `/usr/share/delphiscribe/chrome`. Load the folder as an unpacked browser extension and run `delphiscribe install-browser-host EXTENSION_ID` to register its native host.
 

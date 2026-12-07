@@ -24,7 +24,7 @@ A standalone Rust daemon and GNOME Shell extension support hold-to-talk, release
 
 ### Local model pipeline
 
-**Goal.** Transcribe with Cohere and optionally normalize with S1-mini.
+**Goal.** Transcribe locally and support an explicitly configured local cleanup model.
 
 **User story.** As a frequent dictator, I want short clips processed quickly and a literal fallback for exact wording.
 
@@ -154,3 +154,146 @@ A user can choose the package for their operating system or download the complet
 **Done condition.** A private GitHub repository contains the project and a reproducible release workflow. Build and verify macOS and Windows archives, Linux Debian and RPM packages, a Linux AppImage, and a source archive. State which builds have native desktop evidence.
 
 **Proof method.** Verify archive checksums and contents, inspect package metadata, run each available package entry point, and check the native build jobs. Keep model files, credentials, and generated build directories out of the source archive.
+
+## Next version
+
+**Purpose.** Help a new user get from opening DelphiScribe to their first successful dictation on Linux, macOS, or Windows.
+
+**Current state.** Linux has a shortcut chooser and `delphiscribe doctor`. The macOS and Windows apps use F8 for hold-to-talk. macOS offers a menu action for permissions. Windows currently relies on the setup guide and errors from the recorder or insertion path.
+
+**Target state.** Each desktop app lets users choose and test the shortcuts its backend supports. A setup screen explains what needs attention and offers the relevant system settings or a local test.
+
+### Choose and test recording shortcuts
+
+**User story.** As a new user, I want to choose keys that work on my keyboard and confirm the app receives them before I try dictating into another app.
+
+**Behavior.** Display the current hold-to-talk and start/stop bindings. Let users press a new shortcut or pick a preset, then test it before saving. Preserve the previous binding if the new one cannot be registered. Keep F8 for existing installations and explain Fn/Globe on Mac keyboards that use F8 for media controls. Report a conflict when the platform confirms one. If the platform cannot identify the cause, report that no key event reached DelphiScribe during the test.
+
+```text
+open chooser → pause shortcut actions while capturing a candidate
+reject duplicate or unsupported binding → show the reason
+try candidate with native backend → confirm the press and, for hold-to-talk, its release
+on save → persist the verified binding
+on cancel or failed registration → restore the previous binding
+```
+
+**Design guidance.** Keep the two bindings and their test controls together. Show the pressed keys and test result in text. Support keyboard-only selection and Escape to cancel. Distinguish capturing a key from recording speech.
+
+**Done condition.** A user can save each supported recording shortcut from the app, restart it, test the saved keys in a native editor, and return to the previous keys after failed registration. A test press does not start an ordinary recording or insert into another window.
+
+**Proof method.** Use a packaged app on GNOME Wayland, macOS, and Windows. Exercise hold and release, start and stop, a duplicate binding, an OS-reserved key, Escape, and a restart. Test macOS F8 with both media-key and standard-function-key settings. Confirm Linux backends that lack a shortcut capability explain that state.
+
+### Guide first-run permissions and dictation
+
+**User story.** As a new user, I want DelphiScribe to show why dictation is unavailable and help me resolve the issue without hunting through system settings.
+
+**Behavior.** Show the microphone, shortcut, and text-insertion checks separately. On macOS, guide users through Microphone, Accessibility, and Input Monitoring. On Windows, link to microphone privacy settings and explain when a higher-privilege target prevents insertion. On Linux, use the existing diagnostics to explain microphone, desktop integration, and any permission or consent required by the active backend. Provide a local microphone level test and a sample text field for confirming insertion.
+
+```text
+open setup → read platform capabilities and permission states
+for each incomplete check → show the next action or the reason it is unavailable
+return to app → refresh status
+run mic test → show local input level
+dictate into sample field → confirm insertion or offer transcript recovery
+```
+
+**Design guidance.** Make setup available from the tray or menu bar and Settings. Show each item’s status in text alongside its next action. Keep any prerequisite available from the keyboard. Ask for microphone access when the user starts the mic check.
+
+**Done condition.** A fresh install explains the next step with permissions denied, no microphone, an unavailable shortcut, or an unsupported insertion target. After the user resolves the issue, the corresponding status refreshes and the sample dictation can complete locally.
+
+**Proof method.** Start from a fresh user profile on a packaged app for each platform. Deny and grant access where the operating system exposes that control, unplug the microphone, and try insertion into a supported editor and an unsupported target. Capture the status and the test result for each path.
+
+## Production readiness Kanban
+
+The v0.1.2 preview is the shipping baseline. The next preview should make first dictation and recovery easy to test. The production build should pass those checks from a fresh install on each advertised platform.
+
+| Shipped in v0.1.2 | In the next build | Next to build or verify | Before production |
+| --- | --- | --- | --- |
+| **Models on Fedora.** Download and verify Live English, Standard, and Taiwan Mandarin in Settings. | **Shortcut readback on Fedora.** Settings and `doctor` flag saved keys the daemon has not loaded. | **Native shortcut chooser.** Capture and test hold-to-talk and start/stop in macOS and Windows. Make changes recoverable when a key is unavailable. | **Fresh install and upgrade.** Exercise bundled apps on GNOME Wayland, Apple silicon, and Windows on clean profiles. Verify model downloads, upgrades, launch, and recovery. |
+| **Linux packages and native preview bundles.** DEB, RPM, AppImage, Apple silicon, Windows x64, and source with checksums. Intel Mac builds from source. | **Fedora login launch and chimes.** Add an opt-in login entry and three cue sets with preview. | **Permission and model setup.** Put actionable mic, accessibility, keyboard, and missing-model states in the native apps. Add a mic meter and a sample dictation. | **Distribution.** Sign and notarize the Mac app, sign Windows, and publish a clear upgrade path with version and checksum verification. |
+| **Local capture and recovery.** Live English, phrase insertion, learned words, and GNOME recording glow. | **GNOME destination recovery.** Wait for the original field after interruption. Copy the exact session from a notification when insertion fails. Show whether the last field supplied cleanup context. | **Mac insertion issue.** Run the diagnostic build in TextEdit and the Codex composer, identify the failing stage, and fix or explain it with recovery. Verify in a logged-in Mac session. | **Insertion regressions.** Cover a temporary and permanent focus change, two dictations at one caret, password fields, terminal input, image clipboard preservation, and cancellation. |
+| **Transcription smoke cases.** Four languages plus order numbers and acronyms in the local eval runner. | **macOS verbose diagnostics.** The source includes the option and privacy-preserving insertion logs. The native desktop trial is pending. | **Representative audio and latency.** Record real clips with accents, noisy rooms, mixed languages, and short and long utterances. Measure time to first insertion and final flush. | **Release.** Ship documented desktop support and a known-issues list. Record native test evidence and check that exported diagnostics exclude dictated and editor content. |
+
+**Release order.** Verify the new Fedora behavior and reproduce the Mac insertion issue first. Finish native setup and shortcut testing next. Use the clean-install, upgrade, and insertion checks as the production gate.
+
+## Everyday dictation
+
+**Purpose.** Make local dictation reliable enough to use for everyday writing and editing.
+
+**Current state.** Live English inserts stable words continuously. Standard mode can apply optional cleanup. DelphiScribe can recover the latest transcript, and Gmail and Outlook already receive an email style.
+
+**Target state.** A dictation can correct itself as the speaker changes their mind, be recovered after a failed paste, and use the same local controls for editing and personalization.
+
+**Principles.** Keep audio and text on-device. Preserve the meaning of names, numbers, and negation. Verify the original field before replacing text. Make stored history a user choice.
+
+### 1. Live corrections
+
+**User story.** I can say “Meet at two, actually three” without typing the correction afterwards.
+
+**Behavior.** The first Light cleanup pass for Live English holds each phrase until a natural pause or release. It resolves explicit corrections to a number or time at the end of the phrase and preserves the raw transcription for recovery. The existing word-by-word mode remains available. A later pass may revise a previously inserted phrase when the app can prove ownership of that exact text and caret position.
+
+```text
+capture phrase → decode locally → resolve explicit correction within phrase → apply learned words
+verify original insertion target → deliver corrected phrase or leave it available for recovery
+```
+
+**Design guidance.** Put the opt-in beside Live English settings, explain when the phrase appears, and keep the keyboard controls and existing theme.
+
+**Done condition.** A correction in an uninserted phrase is applied once. Ambiguous wording stays intact. Moving focus never causes a replacement in another field.
+
+**Proof method.** Unit-test unambiguous and ambiguous examples and run the native daemon against an isolated keyboard and sample WAV in Live English.
+
+### 2. Local history and quick recovery
+
+**User story.** I can quickly copy a failed dictation and see what I said before cleanup.
+
+**Behavior.** The top bar can copy the latest completed dictation. Optional text-only history keeps the last 30 completed dictations with raw and formatted views. Pause and cancel produce no incomplete history entries. Turning history off stops future saves. Existing saved text can be cleared explicitly.
+
+```text
+finish session → leave transcript available in memory → if opted in, atomically save raw and formatted text
+open History → copy either version, or confirm clearing the saved list
+```
+
+**Design guidance.** Put History in the existing Settings navigation and the top-bar menu. Keep entries compact and keyboard-accessible. Explain empty, disabled, and unreadable history states in text.
+
+**Done condition.** Starting from an old settings file, nothing is saved to history until enabled. A completed session is written once and both versions remain copyable after restart. Clearing removes the history independently of the latest in-memory result.
+
+**Proof method.** Test bounded storage and clearing, drive a captured WAV through the daemon, and inspect the active history page and copy actions in an isolated GNOME session.
+
+### 3. Voice editing of selected text
+
+**User story.** I can select a paragraph and say “make this shorter” without losing the original.
+
+**Behavior.** A separate shortcut captures the instruction. A verified selection supplies the text for a local rewrite. Show a preview when a replace operation cannot be verified, with Copy as the recovery path.
+
+```text
+capture target, selection, and instruction → run local rewrite → verify the same target and selection
+if verified → replace selected text and make the original available for undo
+otherwise → show the rewrite for copying
+```
+
+**Design guidance.** Identify editing separately from recording. Keep the preview and undo accessible by keyboard, and explain when the editor cannot supply a selection.
+
+**Done condition.** The shortcut rewrites a supported selection without touching a changed selection or another window. Copy and undo work in the supported flow.
+
+**Proof method.** Drive the command with a local model, cancel it, exercise a changed selection, and verify insertion and recovery in the native editor.
+
+### 4. Personal styles, snippets, and corrections
+
+**User story.** I can use the right style in each app, remember common phrases, and fix a spelling for future dictation.
+
+**Behavior.** Let users override the destination’s default style. Enable explicit spoken snippet cues with exact stored expansions. Offer a shortcut from a correction or selected word to Learned words.
+
+```text
+resolve destination policy → choose cleanup style
+recognize an enabled snippet cue → insert the saved expansion exactly
+review a corrected spelling → save it to the local dictionary
+```
+
+**Design guidance.** Group styles by destination and keep the effective style visible. Use readable cue and expansion fields with keyboard save and delete. Keep the existing Learned words list for spelling changes.
+
+**Done condition.** A user can keep a terminal literal, use an email style in Gmail, expand an exact saved snippet, and apply a corrected spelling on subsequent local dictations.
+
+**Proof method.** Exercise destination overrides and snippet boundaries in Gmail, Slack, and a terminal, and verify the chosen spelling on a subsequent recording.
+
+**Release checks.** Compare real clips for time to first insertion, release-to-final-insertion time, and preservation of names, numbers, and meaning. Verify a failed paste, focus change, a noisy room, and a long dictation.

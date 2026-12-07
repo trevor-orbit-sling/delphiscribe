@@ -48,6 +48,7 @@ Summary: Local-first desktop dictation
 License: LicenseRef-DelphiScribe
 URL: https://github.com/trevor-orbit-sling/delphiscribe
 Requires: /usr/bin/bash
+Requires: /usr/bin/gio
 Requires: ca-certificates
 Requires: curl
 Requires: pulseaudio-utils

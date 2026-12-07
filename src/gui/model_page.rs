@@ -9,28 +9,40 @@ use std::{
 
 use eframe::egui::{self, Align, Button, Layout, RichText, Ui};
 
-use crate::model_store::{self, CATALOG, Progress, Status};
+use crate::{
+    model_store::{self, CATALOG, Progress, Status},
+    settings::Settings,
+};
 
 use super::{divider, help, section};
 
 type Checks = [Result<Status, String>; CATALOG.len()];
 
-enum DownloadEvent {
+enum JobEvent {
     Progress(Progress),
-    Done(Result<(), String>),
+    Done(Result<Status, String>),
+}
+
+struct DownloadState {
+    progress: Progress,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for DownloadState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 struct Job {
     model: usize,
-    progress: Progress,
-    cancel: Arc<AtomicBool>,
-    events: mpsc::Receiver<DownloadEvent>,
+    download: Option<DownloadState>,
+    events: mpsc::Receiver<JobEvent>,
 }
 
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+enum Action {
+    Download { update: bool },
+    Remove,
 }
 
 #[derive(Default)]
@@ -38,7 +50,7 @@ pub(super) struct ModelPage {
     checks: Option<Checks>,
     checking: Option<mpsc::Receiver<Checks>>,
     job: Option<Job>,
-    notice: Option<(usize, Result<(), String>)>,
+    notice: Option<(usize, Result<Status, String>)>,
 }
 
 impl ModelPage {
@@ -59,20 +71,41 @@ impl ModelPage {
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some(Job {
             model: index,
-            progress: Progress::Bytes(0),
-            cancel: cancel.clone(),
+            download: Some(DownloadState {
+                progress: Progress::Bytes(0),
+                cancel: cancel.clone(),
+            }),
             events,
         });
         self.notice = None;
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let result = model_store::install(&dir, CATALOG[index], update, &cancel, |progress| {
-                let _ = send.send(DownloadEvent::Progress(progress));
+                let _ = send.send(JobEvent::Progress(progress));
                 ctx.request_repaint();
             })
             .await
+            .map(|()| Status::Current)
             .map_err(|error| format!("{error:#}"));
-            let _ = send.send(DownloadEvent::Done(result));
+            let _ = send.send(JobEvent::Done(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn remove(&mut self, dir: PathBuf, index: usize, ctx: &egui::Context) {
+        let (send, events) = mpsc::channel();
+        self.job = Some(Job {
+            model: index,
+            download: None,
+            events,
+        });
+        self.notice = None;
+        let ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = model_store::remove(&dir, CATALOG[index])
+                .map(|()| Status::Missing)
+                .map_err(|error| format!("{error:#}"));
+            let _ = send.send(JobEvent::Done(result));
             ctx.request_repaint();
         });
     }
@@ -95,27 +128,31 @@ impl ModelPage {
         let Some(job) = &mut self.job else { return };
         let result = loop {
             match job.events.try_recv() {
-                Ok(DownloadEvent::Progress(progress)) => {
-                    job.progress = progress;
+                Ok(JobEvent::Progress(progress)) => {
+                    if let Some(download) = &mut job.download {
+                        download.progress = progress;
+                    }
                 }
-                Ok(DownloadEvent::Done(result)) => break result,
+                Ok(JobEvent::Done(result)) => break result,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    break Err("Download stopped. Try again.".into());
+                    break Err(
+                        "Model operation stopped. Check installed models and try again.".into(),
+                    );
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
         };
         let index = job.model;
-        if result.is_ok()
+        if let Ok(status) = &result
             && let Some(checks) = &mut self.checks
         {
-            checks[index] = Ok(Status::Current);
+            checks[index] = Ok(*status);
         }
         self.notice = Some((index, result));
         self.job = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn show(&mut self, ui: &mut Ui, saved: &Settings) {
         let dir = match model_store::directory() {
             Ok(dir) => dir,
             Err(error) => {
@@ -126,16 +163,15 @@ impl ModelPage {
         if self.checks.is_none() && self.checking.is_none() {
             self.check(dir.clone(), ui.ctx());
         }
+        let selected = model_store::dictation_model(&dir, saved.live_english, saved.language);
+        let idle = self.checking.is_none() && self.job.is_none();
         help(
             ui,
             "Downloads use the internet. Dictation runs on this device.",
         );
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(
-                    self.checking.is_none() && self.job.is_none(),
-                    Button::new("Check installed models"),
-                )
+                .add_enabled(idle, Button::new("Check installed models"))
                 .clicked()
             {
                 self.check(dir.clone(), ui.ctx());
@@ -152,107 +188,21 @@ impl ModelPage {
         let mut action = None;
         for (index, model) in CATALOG.into_iter().enumerate() {
             divider(ui);
-            ui.push_id(model.filename, |ui| {
-                let status = self.checks.as_ref().map(|checks| &checks[index]);
-                let active = self.job.as_ref().filter(|job| job.model == index);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(model.title).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(job) = active {
-                            let cancelling = job.cancel.load(Ordering::Relaxed);
-                            if ui
-                                .add_enabled(
-                                    !cancelling,
-                                    Button::new(if cancelling {
-                                        "Cancelling…"
-                                    } else {
-                                        "Cancel"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                job.cancel.store(true, Ordering::Relaxed);
-                            }
-                        } else if model.download.is_some()
-                            && let Some(Ok(state @ (Status::Missing | Status::Local))) = status
-                        {
-                            let update = *state == Status::Local;
-                            let label = if update {
-                                "Install supported version"
-                            } else {
-                                "Download"
-                            };
-                            if ui
-                                .add_enabled(
-                                    self.job.is_none() && self.checking.is_none(),
-                                    Button::new(label),
-                                )
-                                .on_hover_text(if update {
-                                    "Keeps the existing file as a backup."
-                                } else {
-                                    "Download the verified model file."
-                                })
-                                .clicked()
-                            {
-                                action = Some((index, update));
-                            }
-                        }
-                    });
-                });
-                help(ui, model.description);
-                match status {
-                    _ if active.is_some() => (),
-                    _ if self.checking.is_some() => help(ui, "Checking installed file…"),
-                    Some(Ok(Status::Missing)) if model.download.is_none() => {
-                        help(ui, "Optional · Add a cleanup GGUF to the model folder.")
-                    }
-                    Some(Ok(Status::Missing)) => help(ui, "Not installed"),
-                    Some(Ok(Status::Local)) if model.download.is_none() => {
-                        help(ui, "Local file available")
-                    }
-                    Some(Ok(Status::Local)) => {
-                        help(ui, "Different local file · Kept as a backup if replaced")
-                    }
-                    Some(Ok(Status::Current)) => {
-                        help(ui, "Installed · Matches this app’s supported version")
-                    }
-                    Some(Err(error)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                    None => (),
-                }
-                if let Some(download) = model.download {
-                    let size = readable_size(download.bytes);
-                    if let Some(job) = active {
-                        match job.progress {
-                            Progress::Bytes(bytes) if bytes > 0 => {
-                                let percent = bytes as f32 / download.bytes as f32;
-                                ui.add(egui::ProgressBar::new(percent).text(format!(
-                                    "Downloading · {} of {size}",
-                                    readable_size(bytes)
-                                )));
-                            }
-                            Progress::Bytes(_) => help(ui, "Connecting to the model host…"),
-                            Progress::Verifying => help(ui, "Verifying the download…"),
-                        }
-                    } else if !matches!(status, Some(Ok(Status::Current))) {
-                        help(ui, &format!("Download size · {size}"));
-                    }
-                }
-                if let Some((_, result)) = self.notice.as_ref().filter(|(model, _)| *model == index)
-                {
-                    match result {
-                        Ok(()) => help(ui, "Restart dictation to use the new file."),
-                        Err(error) if error == "Download cancelled" => help(ui, error),
-                        Err(error) => {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
-                        }
-                    }
-                }
-            });
+            let row_action = ui
+                .push_id(model.filename, |ui| {
+                    self.model_row(ui, index, selected.filename == model.filename)
+                })
+                .inner;
+            if let Some(row_action) = row_action {
+                action = Some((index, row_action));
+            }
         }
-        if let Some((index, update)) = action {
-            self.download(dir.clone(), index, update, ui.ctx());
+        match action {
+            Some((index, Action::Download { update })) => {
+                self.download(dir.clone(), index, update, ui.ctx())
+            }
+            Some((index, Action::Remove)) => self.remove(dir.clone(), index, ui.ctx()),
+            None => (),
         }
 
         divider(ui);
@@ -261,13 +211,129 @@ impl ModelPage {
         if ui.button("Copy folder path").clicked() {
             ui.ctx().copy_text(dir.to_string_lossy().into_owned());
         }
-        help(
-            ui,
-            &format!(
-                "For manual cleanup, use the filename {}.",
-                model_store::CLEANUP.filename
+    }
+
+    fn model_row(&self, ui: &mut Ui, index: usize, selected: bool) -> Option<Action> {
+        let model = CATALOG[index];
+        let status = self.checks.as_ref().map(|checks| &checks[index]);
+        let job = self.job.as_ref().filter(|job| job.model == index);
+        let download = job.and_then(|job| job.download.as_ref());
+        let idle = self.checking.is_none() && self.job.is_none();
+        let size = model.download.map(|file| readable_size(file.bytes));
+        let mut action = None;
+        ui.horizontal(|ui| {
+            let title = ui.label(RichText::new(model.title).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(download) = download {
+                    let cancelling = download.cancel.load(Ordering::Relaxed);
+                    let label = if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    };
+                    if ui.add_enabled(!cancelling, Button::new(label)).clicked() {
+                        download.cancel.store(true, Ordering::Relaxed);
+                    }
+                    return;
+                }
+
+                let removable = matches!(
+                    status,
+                    Some(Ok(Status::Current | Status::Local | Status::BrokenLink))
+                );
+                let remove_label = if job.is_some() {
+                    "Removing…"
+                } else {
+                    "Remove"
+                };
+                if ui
+                    .add_enabled(idle && removable, Button::new(remove_label))
+                    .labelled_by(title.id)
+                    .on_hover_text("Move this file to Trash.")
+                    .clicked()
+                {
+                    action = Some(Action::Remove);
+                }
+
+                if size.is_none() {
+                    return;
+                }
+
+                let update = matches!(status, Some(Ok(Status::Local)));
+                let downloadable = update || matches!(status, Some(Ok(Status::Missing)));
+                let download_label = if update { "Update" } else { "Download" };
+                if ui
+                    .add_enabled(idle && downloadable, Button::new(download_label))
+                    .labelled_by(title.id)
+                    .on_hover_text(if update {
+                        "Install the verified version and keep a backup of the existing file."
+                    } else {
+                        "Download the verified model file."
+                    })
+                    .clicked()
+                {
+                    action = Some(Action::Download { update });
+                }
+            });
+        });
+        help(ui, model.description);
+        if selected {
+            help(ui, "Selected for your saved language and mode");
+        }
+
+        match (status, size.as_deref()) {
+            _ if job.is_some() => (),
+            _ if self.checking.is_some() => help(ui, "Checking installed file…"),
+            (Some(Ok(Status::Missing)), Some(size)) => {
+                help(ui, &format!("Available to download · {size}"))
+            }
+            (Some(Ok(Status::Missing)), None) => {
+                help(ui, &format!("Add {} to the model folder.", model.filename))
+            }
+            (Some(Ok(Status::Local)), Some(size)) => help(
+                ui,
+                &format!("Installed · Local version · Update size {size}"),
             ),
-        );
+            (Some(Ok(Status::Local)), None) => help(ui, "Installed · Local file"),
+            (Some(Ok(Status::Current)), _) => help(ui, "Installed · Verified"),
+            (Some(Ok(Status::BrokenLink)), _) => {
+                help(
+                    ui,
+                    "Model link is missing its file. Remove the link to replace it.",
+                );
+            }
+            (Some(Err(error)), _) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            (None, _) => (),
+        }
+        if let (Some(download), Some(file), Some(size)) = (download, model.download, size) {
+            match download.progress {
+                Progress::Bytes(bytes) if bytes > 0 => {
+                    let percent = bytes as f32 / file.bytes as f32;
+                    ui.add(
+                        egui::ProgressBar::new(percent)
+                            .text(format!("Downloading · {} of {size}", readable_size(bytes))),
+                    );
+                }
+                Progress::Bytes(_) => help(ui, "Connecting to the model host…"),
+                Progress::Verifying => help(ui, "Verifying the download…"),
+            }
+        }
+        if let Some((_, result)) = self.notice.as_ref().filter(|(model, _)| *model == index) {
+            match result {
+                Ok(Status::Missing) => help(
+                    ui,
+                    "Moved to Trash. Running dictation uses its current model until restart.",
+                ),
+                Ok(_) => help(ui, "Restart dictation to use the new file."),
+                Err(error) if error == "Download cancelled" => help(ui, error),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            }
+        }
+        action
     }
 }
 

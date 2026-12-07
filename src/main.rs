@@ -1,14 +1,18 @@
 mod audio;
+mod autostart;
 mod doctor;
 mod gui;
+mod history;
 mod learned;
 mod live;
 mod model_store;
 mod models;
+mod phrase_cleanup;
 mod profile;
 mod recovery;
 mod service;
 mod settings;
+mod shortcuts;
 mod sounds;
 mod surrounding;
 mod tray;
@@ -37,6 +41,7 @@ use crate::{
 struct Cli {
     #[arg(long, global = true, env = "DELPHISCRIBE_ASR")]
     asr_model: Option<PathBuf>,
+    /// Use a local GGUF model for English cleanup in Standard mode.
     #[arg(long, global = true, env = "DELPHISCRIBE_CLEANUP")]
     cleanup_model: Option<PathBuf>,
     /// Override the saved dictation language.
@@ -80,6 +85,9 @@ enum Action {
         /// Open Learned words directly.
         #[arg(long)]
         words: bool,
+        /// Open dictation history directly.
+        #[arg(long, conflicts_with = "words")]
+        history: bool,
     },
     /// Show a settings launcher in the KDE Plasma system tray.
     Tray,
@@ -109,30 +117,19 @@ enum Action {
 impl Cli {
     fn models(&self, live: bool, language: DictationLanguage) -> Result<ModelConfig> {
         ensure!(
-            !live || language == DictationLanguage::English,
-            "Live English requires English. Use Standard for other languages"
+            !live || language.supports_live(),
+            "Live English is unavailable for this language. Use Standard mode"
         );
         let own = model_store::directory()?;
-        let asr_model = if live {
-            model_store::LIVE
-        } else if language == DictationLanguage::TaiwanMandarin
-            && own.join(model_store::TAIWAN.filename).is_file()
-        {
-            model_store::TAIWAN
-        } else {
-            model_store::STANDARD
-        };
+        let asr_model = model_store::dictation_model(&own, live, language);
         let asr = self
             .asr_model
             .clone()
             .unwrap_or_else(|| own.join(asr_model.filename));
-        let cleanup = if live || self.no_cleanup || language != DictationLanguage::English {
+        let cleanup = if live || self.no_cleanup || !language.is_english() {
             None
         } else {
-            self.cleanup_model.clone().or_else(|| {
-                let path = own.join(model_store::CLEANUP.filename);
-                path.is_file().then_some(path)
-            })
+            self.cleanup_model.clone()
         };
         if live {
             ensure!(
@@ -148,7 +145,7 @@ impl Cli {
         if let Some(model) = &cleanup {
             ensure!(
                 model.is_file(),
-                "Cleanup model missing. See DelphiScribe → Models, pass --cleanup-model, or use --no-cleanup"
+                "Cleanup model missing. Check the --cleanup-model path or pass --no-cleanup"
             );
         }
         Ok(ModelConfig {
@@ -176,8 +173,7 @@ async fn main() -> Result<()> {
         } => {
             let settings = Settings::load()?;
             let language = cli.language.unwrap_or(settings.language);
-            let live = *live
-                || (!phrase && settings.live_english && language == DictationLanguage::English);
+            let live = *live || (!phrase && settings.live_english && language.supports_live());
             let config = cli.models(live, language)?;
             let recovery = save_last.then(Recovery::new).transpose()?;
             let hotkey = hotkey.clone().unwrap_or_else(|| settings.hotkey.clone());
@@ -206,7 +202,16 @@ async fn main() -> Result<()> {
                 _ = terminate.recv() => (),
             }
         }
-        Action::Settings { words } => gui::run(*words)?,
+        Action::Settings { words, history } => {
+            let page = if *words {
+                gui::Page::Words
+            } else if *history {
+                gui::Page::History
+            } else {
+                gui::Page::General
+            };
+            gui::run(page)?;
+        }
         Action::Tray => tray::run().await?,
         Action::Doctor => doctor::run().await,
         Action::Transcribe {

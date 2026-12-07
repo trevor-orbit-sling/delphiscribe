@@ -8,9 +8,11 @@ Run the diagnostic from the desktop where you use DelphiScribe. It identifies th
 
 ## Desktop support
 
-GNOME Wayland has the DelphiScribe adapter for hold-to-talk, target checks, text insertion, and the voice-reactive window indicator. The Shell extension adds a top-bar button for Settings and Learned words. Install and enable the extension, then start the daemon as the same desktop user. GNOME Shell provides the target window identity and frame geometry. [GNOME setup](../README.md#run-on-fedora) · [Mutter window frame API](https://gnome.pages.gitlab.gnome.org/mutter/meta/method.Window.get_frame_rect.html)
+GNOME Wayland has the DelphiScribe adapter for hold-to-talk, target checks, text insertion, and the voice-reactive window indicator. The Shell extension adds a top-bar button for Settings and Learned words. Install and enable the extension, then start the daemon as the same desktop user. GNOME Shell provides the target window identity and frame geometry. [GNOME setup](../platforms/linux/README.md#first-run) · [Mutter window frame API](https://gnome.pages.gitlab.gnome.org/mutter/meta/method.Window.get_frame_rect.html)
 
 If the diagnostic reports an older version of the extension in memory, reload the extension or sign out and back in to start using the installed version.
+
+After saving shortcut changes, check the status below the shortcut controls in General settings or run `delphiscribe doctor`. Both compare the saved shortcuts with the values reported by the running daemon. Restart dictation if the saved values differ. A daemon started with `serve --hotkey` uses that override for hold-to-talk.
 
 On KDE Plasma, open **DelphiScribe Tray** from the launcher or run `delphiscribe tray`. Click the icon to open Settings, or right-click for Learned words and Quit. An AppImage can start the tray with the same `tray` argument.
 
@@ -33,6 +35,22 @@ delphiscribe transcribe recording.wav
 The name of a compositor or the presence of a utility just identifies a candidate. Require the live protocol or IPC connection before enabling any adapter. Treat shortcut binding, keyboard consent, target verification, and the ability to follow a target frame as independent checks. A layer-shell surface anchors to an output. It still needs a separate source of target identity and bounds. [GlobalShortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html) · [RemoteDesktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) · [Layer Shell protocol](https://github.com/swaywm/wlr-protocols/blob/master/unstable/wlr-layer-shell-unstable-v1.xml)
 
 For a new adapter, test holding and releasing the shortcut, moving the original window across monitors, losing focus, and closing the destination during capture. If the target is unknown or has changed, keep the transcript for recovery with `delphiscribe last`.
+
+## Wearable dictation button
+
+Pair the wearable in GNOME Bluetooth settings as a Bluetooth Low Energy keyboard using HID over GATT. A USB receiver also works when it presents the button as a keyboard. Set **Peripheral shortcut** under **DelphiScribe → General settings** to reserve a separate start/stop key for the button. Focus the window where you want the text to go. [Bluetooth HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile-hogp/)
+
+| Control | Example GNOME binding | Firmware behavior |
+| --- | --- | --- |
+| Hold to talk | Pause (`0x48`) | Send key down when pressed and key up when released. |
+| Start/stop | Scroll Lock (`0x47`) | Send one key down and key up per tap. The first tap starts recording and the next tap finishes it. |
+| Peripheral | F9 (`0x42`) | Send one key down and key up per tap. This starts or stops the same recording as the regular start/stop shortcut. |
+
+The usage IDs are on HID page `0x07` (Keyboard/Keypad). [USB HID Usage Tables](https://www.usb.org/document-library/hid-usage-tables-17)
+
+Choose the audio source separately under **Microphone**. A button can use a mic already connected to the computer. A wearable with a built-in mic needs an audio input the desktop recognizes, such as a Bluetooth headset microphone or a receiver that presents a USB audio input. With PipeWire and WirePlumber, the Bluetooth headset profile can expose a microphone. Dictation runs locally. [WirePlumber Bluetooth audio](https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/bluetooth.html)
+
+If a start/stop button disconnects during a recording, press the same shortcut on another keyboard to finish the dictation.
 
 ## Audio recovery
 

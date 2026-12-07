@@ -23,12 +23,7 @@ struct SavedText {
 
 impl Recovery {
     pub fn new() -> Result<Self> {
-        let state = env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-            .context("Find the user state folder")?;
-        Ok(Self::at(state.join("delphiscribe/last-dictation.json")))
+        Ok(Self::at(state_path("last-dictation.json")?))
     }
 
     fn at(path: PathBuf) -> Self {
@@ -56,24 +51,13 @@ impl Recovery {
         if self.generation != *active {
             return Ok(());
         }
-        let parent = self.path.parent().context("Find the recovery folder")?;
-        fs::create_dir_all(parent).context("Create the recovery folder")?;
-        let mut file =
-            tempfile::NamedTempFile::new_in(parent).context("Create recovery checkpoint")?;
-        serde_json::to_writer(
-            file.as_file_mut(),
+        write_private_json(
+            &self.path,
             &SavedText {
                 raw: raw.to_owned(),
                 text: text.to_owned(),
             },
         )
-        .context("Write recovery text")?;
-        file.write_all(b"\n").context("Write recovery text")?;
-        file.as_file().sync_all().context("Sync recovery text")?;
-        file.persist(&self.path)
-            .context("Replace recovery checkpoint")?;
-        sync_directory(parent)?;
-        Ok(())
     }
 
     pub fn load(&self, raw: bool) -> Result<Option<String>> {
@@ -100,10 +84,30 @@ impl Recovery {
     }
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn state_path(file: &str) -> Result<PathBuf> {
+    let state = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .context("Find the user state folder")?;
+    Ok(state.join("delphiscribe").join(file))
+}
+
+pub(crate) fn write_private_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let parent = path.parent().context("Find the state folder")?;
+    fs::create_dir_all(parent).context("Create the state folder")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent).context("Create private state file")?;
+    serde_json::to_writer(file.as_file_mut(), value).context("Write state data")?;
+    file.write_all(b"\n").context("Write state data")?;
+    file.as_file().sync_all().context("Sync state data")?;
+    file.persist(path).context("Replace state file")?;
+    sync_directory(parent)
+}
+
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     fs::File::open(path)
         .and_then(|directory| directory.sync_all())
-        .context("Sync recovery directory")
+        .context("Sync state directory")
 }
 
 #[cfg(test)]

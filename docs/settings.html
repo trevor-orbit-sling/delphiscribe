@@ -368,7 +368,7 @@
           <h2 class="topic-heading" id="live" tabindex="-1">Live English</h2>
           <p>Use Live English to insert stable words while you keep speaking. On release, DelphiScribe writes the remaining words. Parakeet Unified English adds punctuation, and DelphiScribe applies your learned spellings. This mode skips the cleanup pass.</p>
           <ol>
-            <li>Open <strong>Models</strong> in Settings and download <strong>Live English</strong>. Dictation runs locally after download.</li>
+            <li>Open <strong>Models</strong> in Settings and download <strong>Parakeet Unified English</strong>. Dictation runs locally after download.</li>
             <li>In <strong>General settings</strong>, set <strong>Dictation mode</strong> to <strong>Live English</strong>, save, and restart the daemon.</li>
           </ol>
           <p>You can also start the daemon in live mode from a terminal.</p>
@@ -387,11 +387,13 @@
           <dl class="details">
             <div><dt>Hold-to-talk shortcut</dt><dd>Click the shortcut and press a function key or a combination with Ctrl or Alt. Choose from common keys for Pause and Scroll Lock. Save and restart the daemon.</dd></div>
             <div><dt>Start/stop shortcut</dt><dd>Choose a second key to press once to start recording and again to stop. Save the change and restart the daemon.</dd></div>
+            <div><dt>Peripheral shortcut</dt><dd>Choose an optional start/stop key for a button that sends a keyboard key. This works alongside the regular recording shortcuts.</dd></div>
             <div><dt>Microphone</dt><dd>Use the system default or pick a specific input. Choose <strong>Refresh</strong> after reconnecting a microphone.</dd></div>
             <div><dt>Dictation mode</dt><dd>Standard uses pause or release insertion. Live English adds stable words as you speak. Save and restart after changing mode.</dd></div>
-            <div><dt>Language</dt><dd>Choose English, Spanish, French, or Mandarin with Traditional Chinese output. The last three use Standard mode. Taiwan Mandarin uses Qwen3-ASR when installed, with Cohere as the fallback.</dd></div>
+            <div><dt>Light cleanup for live dictation</dt><dd>Correct simple spoken changes to numbers and times when the current phrase is ready to insert.</dd></div>
+            <div><dt>Language</dt><dd>Standard mode uses Wattle for English (Australia) and QuisperX Medium for English (New Zealand) when installed. Cohere Transcribe fills in when a regional model is missing. Standard also supports Spanish, French, and Mandarin (Traditional). Live English supports English and English (Australia).</dd></div>
             <div><dt>Insert text at natural pauses</dt><dd>In standard mode, add finished phrases as you pause. Turn this off to insert the dictation on release.</dd></div>
-            <div><dt>Output style</dt><dd>Standard mode offers Clean for everyday writing, Email for a message layout, and Literal for words with learned spellings. Automatic uses the destination to pick a style.</dd></div>
+            <div><dt>Output style</dt><dd>Automatic uses the destination to pick a style. In Standard English, Clean and Email use a local model supplied at startup with <code>--cleanup-model</code>. Literal applies learned spellings to the transcript.</dd></div>
             <div><dt>Cleanup context</dt><dd>In supported editors, local cleanup can use the last word, nearby text, or up to 3,200 characters around the cursor. Choose Off to skip this context.</dd></div>
             <div><dt>Chime volume</dt><dd>Turn the start and stop chimes on or off, adjust their volume, or choose <strong>Preview</strong> to hear both.</dd></div>
           </dl>
@@ -401,8 +403,8 @@
           <h2 class="topic-heading" id="appearance" tabindex="-1">Appearance</h2>
           <p>Choose <strong>System</strong> to follow the desktop’s color preference, or set <strong>Light</strong> or <strong>Dark</strong> for the settings window.</p>
           <dl class="details">
-            <div><dt>Recording color</dt><dd>Choose Ice, Mint, Amber, Orchid, or Rainbow. The colored rim marks the receiving window. The trace follows your voice.</dd></div>
-            <div><dt>Expand glow while speaking</dt><dd>Fill a band outside the receiving window as you speak. When desktop animations are disabled, DelphiScribe uses a steady rim.</dd></div>
+            <div><dt>Animation</dt><dd>Choose how the indicator follows your voice. <strong>Wave</strong> is a single wave along the bottom edge. <strong>Silk</strong> is three thin crossing waves. <strong>Embers</strong> sends sparks up from the bottom edge. <strong>Pills</strong> is a small equaliser. <strong>Pulse</strong> sends light around the frame on each syllable. When desktop animations are disabled, DelphiScribe uses a steady rim.</dd></div>
+            <div><dt>Indicator color</dt><dd>Choose Ice, Mint, Amber, Orchid, Rainbow, or <strong>Custom</strong> and pick any color. The colored rim marks the receiving window.</dd></div>
             <div><dt>Show words as they’re inserted</dt><dd>See the latest text sent to the focused editor while recording.</dd></div>
           </dl>
         </section>
@@ -420,6 +422,7 @@
 
         <section class="topic">
           <h2 class="topic-heading" id="recovery" tabindex="-1">Recovery and setup</h2>
+          <p>On GNOME, choose <strong>Copy last dictation</strong> in the top bar, or press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd>. In <strong>Settings → History</strong>, you can enable text-only history and copy raw or formatted text from a saved dictation.</p>
           <p>If a window changes or insertion fails, retrieve the latest transcript. Add <code>--raw</code> for the model’s original wording.</p>
           <div class="command">
             <pre><code id="recover-command">delphiscribe last</code></pre>

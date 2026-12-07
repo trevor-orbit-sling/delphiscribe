@@ -8,6 +8,7 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
@@ -19,6 +20,7 @@ const PATH = '/org/delphiscribe/DelphiScribe';
 const SETTINGS_APP = 'org.delphiscribe.DelphiScribe.desktop';
 const NEXT_INTERVAL_US = 64_000;
 const PASTE_INTERVAL_US = 120_000;
+const RETURN_WAIT_US = 10_000_000;
 const MAX_CLIPBOARD_BYTES = 128 * 1024 * 1024;
 const TEXT_MIME = 'text/plain;charset=utf-8';
 const TEXT_FORMATS = new Set(['STRING', 'TEXT', 'UTF8_STRING', 'COMPOUND_TEXT']);
@@ -99,11 +101,14 @@ export default class DelphiScribe extends Extension {
         this._tracker = Shell.WindowTracker.get_default();
         this._hold = 0;
         this._toggle = 0;
+        this._peripheral = 0;
         this._learnedWords = 0;
+        this._copyShortcut = 0;
         this._escape = 0;
         this._session = null;
         this._owner = null;
         this._clipboard = null;
+        this._recoveryNotice = null;
         this._clipboardGeneration = 0;
         this._lastPasteTime = 0;
         this._addPanel();
@@ -112,7 +117,7 @@ export default class DelphiScribe extends Extension {
             [global.display, global.display.connect('accelerator-activated', (_display, action) => {
                 if (action === this._hold)
                     this._press(false);
-                else if (action === this._toggle) {
+                else if (action === this._toggle || action === this._peripheral) {
                     if (this._session?.toggle)
                         this._release();
                     else if (!this._session)
@@ -122,6 +127,8 @@ export default class DelphiScribe extends Extension {
                     this._cancel();
                 else if (action === this._learnedWords && !this._session)
                     this._openLearnedWords();
+                else if (action === this._copyShortcut)
+                    this._copyLast();
             })],
             [global.display, global.display.connect('accelerator-deactivated', (_display, action) => {
                 if (action === this._hold && this._session && !this._session.toggle)
@@ -130,10 +137,12 @@ export default class DelphiScribe extends Extension {
             [global.display, global.display.connect('notify::focus-window', () => {
                 const session = this._session;
                 const focused = global.display.focus_window;
-                if (session && session.window !== focused && !session.targetChanged) {
-                    session.targetChanged = true;
-                    this._overlay.clearTranscript();
-                    this._reportFocusLoss(session, windowId(focused));
+                if (session) {
+                    session.focusRevision++;
+                    if (session.window !== focused) {
+                        session.interrupted = true;
+                        this._overlay.clearTranscript();
+                    }
                 }
             })],
             [selection, selection.connect('owner-changed', (_selection, selectionType) => {
@@ -154,6 +163,7 @@ export default class DelphiScribe extends Extension {
     disable() {
         Gio.bus_unwatch_name(this._watch);
         this._detach();
+        this._recoveryNotice?.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
         this._restoreClipboard();
         for (const [object, signal] of this._signals)
             object.disconnect(signal);
@@ -175,14 +185,24 @@ export default class DelphiScribe extends Extension {
             this._hold = this._grab(key, true);
             this._streaming = !key.includes('<');
             this._learnedWords = this._grab('<Super><Shift>d');
+            this._copyShortcut = this._grab('<Super><Shift>c');
             this._panelStatus.label.text = this._hold ? 'Ready to dictate' : 'Shortcut unavailable';
             if (!this._hold)
                 Main.notify('DelphiScribe', 'The dictation shortcut is unavailable. Choose another key.');
-            const [toggle] = await call(owner, 'ToggleShortcut', '()', [], 1000).catch(() => ['']);
-            if (owner === this._owner && toggle) {
+            const [[toggle], [peripheral]] = await Promise.all([
+                call(owner, 'ToggleShortcut', '()', [], 1000).catch(() => ['']),
+                call(owner, 'PeripheralShortcut', '()', [], 1000).catch(() => ['']),
+            ]);
+            if (owner !== this._owner)
+                return;
+            if (toggle)
                 this._toggle = this._grab(toggle);
-                if (!this._toggle)
-                    Main.notify('DelphiScribe', 'The start/stop shortcut is unavailable. Choose another key.');
+            if (peripheral)
+                this._peripheral = this._grab(peripheral);
+            if (toggle && !this._toggle)
+                Main.notify('DelphiScribe', 'The start/stop shortcut is unavailable. Choose another key.');
+            if (peripheral && !this._peripheral) {
+                Main.notify('DelphiScribe', 'The peripheral shortcut is unavailable. Choose another key.');
             }
         } catch (error) {
             if (owner === this._owner) {
@@ -196,16 +216,45 @@ export default class DelphiScribe extends Extension {
         this._cancel();
         this._ungrab(this._hold);
         this._ungrab(this._toggle);
+        this._ungrab(this._peripheral);
         this._ungrab(this._learnedWords);
+        this._ungrab(this._copyShortcut);
         this._hold = 0;
         this._toggle = 0;
+        this._peripheral = 0;
         this._learnedWords = 0;
+        this._copyShortcut = 0;
         this._owner = null;
         this._panelStatus.label.text = 'Dictation service is off';
     }
 
     _openLearnedWords() {
         this._openSettings('LearnedWords');
+    }
+
+    async _copyLast() {
+        const owner = this._owner;
+        if (!owner || Main.sessionMode.isLocked)
+            return;
+        try {
+            const [text] = await call(owner, 'CompletedText', '()', [], 2000).catch(error => {
+                if (unknownMethod(error))
+                    return call(owner, 'Last', '(b)', [false], 750);
+                throw error;
+            });
+            if (owner !== this._owner || Main.sessionMode.isLocked)
+                return;
+            if (text) {
+                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+                Main.notify('DelphiScribe', 'Copied the latest dictation.');
+            } else {
+                Main.notify('DelphiScribe', 'No dictation is available to copy yet.');
+            }
+        } catch (error) {
+            if (owner === this._owner)
+                Main.notify('DelphiScribe', 'Couldn’t copy the latest dictation.');
+            console.error(error);
+        }
     }
 
     _addPanel() {
@@ -216,9 +265,14 @@ export default class DelphiScribe extends Extension {
         }));
         this._panelStatus = new PopupMenu.PopupMenuItem('Dictation service is off', {reactive: false});
         this._panel.menu.addMenuItem(this._panelStatus);
+        this._contextStatus = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._panel.menu.addMenuItem(this._contextStatus);
+        this._contextStatus.hide();
         this._panel.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._panel.menu.addAction('Settings', () => this._openSettings());
         this._panel.menu.addAction('Learned words', () => this._openLearnedWords());
+        this._panel.menu.addAction('History', () => this._openSettings('History'));
+        this._panel.menu.addAction('Copy last dictation', () => this._copyLast());
         Main.panel.addToStatusArea(this.uuid, this._panel);
     }
 
@@ -265,11 +319,16 @@ export default class DelphiScribe extends Extension {
         const session = {
             window, app, pid: Math.max(0, window.get_pid()), owner: this._owner, token: null, toggle,
             released: false, levelTimer: 0, nextPoll: 0, nextRequest: null, delivery: Promise.resolve(),
-            precedingPaste: '', targetChanged: false, pasteSuppressed: false,
+            precedingPaste: '', interrupted: false, resumeEnabled: false, closedTarget: false,
+            returnBy: 0, recoveryReason: '', focusRevision: 0,
             terminal: isTerminal(app, wmClass, instance),
         };
         this._session = session;
-        session.closed = window.connect('unmanaged', () => this._cancel());
+        session.closed = window.connect('unmanaged', () => {
+            session.closedTarget = true;
+            this._suppressPaste(session, 'The original window closed.');
+            this._overlay.hide();
+        });
         this._escape = this._grab('Escape');
         this._overlay.show(window, 'recording');
         try {
@@ -285,8 +344,8 @@ export default class DelphiScribe extends Extension {
                 await call(session.owner, 'Cancel', '(t)', [token]).catch(() => {});
                 return;
             }
-            if (session.targetChanged)
-                this._reportFocusLoss(session, 0);
+            // Focus may have moved before the daemon captured the original field.
+            session.resumeEnabled = this._sameTarget(session) && !session.interrupted;
             if (session.released) {
                 this._finish(session);
             } else {
@@ -310,7 +369,7 @@ export default class DelphiScribe extends Extension {
     _pollNext(session) {
         const now = GLib.get_monotonic_time();
         if ((!session.toggle && !this._streaming) || session.nextDisabled || session.nextRequest || session.released ||
-            session.targetChanged || session.pasteSuppressed || now < session.nextPoll)
+            !this._sameTarget(session) || session.recoveryReason || now < session.nextPoll)
             return;
         session.nextPoll = now + NEXT_INTERVAL_US;
         session.nextRequest = call(session.owner, 'Next', '(tt)',
@@ -334,17 +393,28 @@ export default class DelphiScribe extends Extension {
 
     async _finish(session) {
         this._stopLevels(session);
-        this._overlay.show(session.window, 'processing');
+        if (!session.closedTarget)
+            this._overlay.show(session.window, 'processing');
         try {
             await session.nextRequest;
             if (this._session !== session)
                 return;
             const [text, safe] = await call(session.owner, 'Finish', '(tt)',
-                [session.token, windowId(global.display.focus_window)]);
+                [session.token, windowId(session.window)]);
+            session.returnBy = GLib.get_monotonic_time() + RETURN_WAIT_US;
+            if (!safe)
+                this._suppressPaste(session, 'The original field could not accept the dictation.');
             this._enqueue(session, text, safe);
             await session.delivery;
+            if (this._session === session) {
+                if (session.recoveryReason)
+                    await this._notifyRecovery(session);
+                await this._updateContextStatus(session);
+            }
         } catch (error) {
-            this._fail(session, 'Dictation couldn’t finish.', error);
+            this._suppressPaste(session, 'Dictation could not finish.');
+            if (!await this._notifyRecovery(session))
+                this._fail(session, 'Dictation couldn’t finish.', error);
         } finally {
             if (this._session === session)
                 this._clear();
@@ -352,26 +422,26 @@ export default class DelphiScribe extends Extension {
     }
 
     _enqueue(session, text, safe) {
-        if (!text || this._session !== session || session.pasteSuppressed)
+        if (!text || this._session !== session || session.recoveryReason)
             return;
         session.delivery = session.delivery.then(async () => {
-            if (this._session !== session || session.pasteSuppressed)
+            if (this._session !== session || session.recoveryReason)
                 return;
-            if (!safe || !this._sameTarget(session)) {
-                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+            if (!safe || !await this._waitForTarget(session)) {
+                this._suppressPaste(session, 'The original field did not become available.');
                 return;
             }
             const wait = PASTE_INTERVAL_US - (GLib.get_monotonic_time() - this._lastPasteTime);
             if (wait > 0)
                 await delay(Math.ceil(wait / 1000));
-            if (!this._sameTarget(session)) {
-                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+            if (!await this._waitForTarget(session)) {
+                this._suppressPaste(session, 'The original field did not become available.');
                 return;
             }
             await this._insert(session, text);
         }).catch(error => {
             console.error(error);
-            this._suppressPaste(session, 'Couldn’t insert the dictation. Recover the text with delphiscribe last.');
+            this._suppressPaste(session, 'The editor could not accept the dictation.');
         });
     }
 
@@ -390,25 +460,91 @@ export default class DelphiScribe extends Extension {
     }
 
     _suppressPaste(session, message) {
-        if (this._session !== session || session.pasteSuppressed)
+        if (this._session !== session || session.recoveryReason)
             return;
-        session.pasteSuppressed = true;
-        Main.notify('DelphiScribe', message);
+        session.recoveryReason = message;
+    }
+
+    async _notifyRecovery(session) {
+        const [transcript] = await call(session.owner, 'SessionTranscript', '(t)', [session.token], 550)
+            .catch(() => ['']);
+        if (this._session !== session || !transcript)
+            return false;
+        this._recoveryNotice?.destroy(MessageTray.NotificationDestroyedReason.REPLACED);
+        const source = MessageTray.getSystemSource();
+        const notification = new MessageTray.Notification({
+            source,
+            title: 'Dictation ready to copy',
+            body: session.recoveryReason,
+        });
+        const copy = () => {
+            if (!Main.sessionMode.isLocked)
+                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, transcript);
+        };
+        notification.connect('activated', copy);
+        notification.addAction('Copy dictation', copy);
+        notification.connect('destroy', () => {
+            if (this._recoveryNotice === notification)
+                this._recoveryNotice = null;
+        });
+        this._recoveryNotice = notification;
+        source.addNotification(notification);
+        return true;
+    }
+
+    async _updateContextStatus(session) {
+        const [status] = await call(session.owner, 'TextContextStatus', '(t)', [session.token], 300)
+            .catch(() => ['']);
+        if (this._session !== session)
+            return;
+        switch (status) {
+        case 'available':
+            this._contextStatus.label.text = 'Last dictation read text context';
+            this._contextStatus.show();
+            break;
+        case 'unavailable':
+            this._contextStatus.label.text = 'Last field did not share text context';
+            this._contextStatus.show();
+            break;
+        default:
+            this._contextStatus.hide();
+        }
+    }
+
+    async _waitForTarget(session) {
+        while (this._session === session && !session.recoveryReason && !session.closedTarget) {
+            if (this._sameTarget(session))
+                return true;
+            session.interrupted = true;
+            if (!session.resumeEnabled || (session.returnBy && GLib.get_monotonic_time() >= session.returnBy))
+                break;
+            if (session.released)
+                this._panelStatus.label.text = 'Waiting for the original window';
+            await delay(80);
+        }
+        return false;
     }
 
     _sameTarget(session) {
-        return this._session === session && !session.targetChanged && session.window === global.display.focus_window &&
+        return this._session === session && !session.closedTarget && session.window === global.display.focus_window &&
             !Main.sessionMode.isLocked && !Main.overview.visible && Main.modalCount === 0;
     }
 
-    _reportFocusLoss(session, window) {
-        if (session.token !== null && !session.destinationUnavailable)
-            call(session.owner, 'CheckDestination', '(tt)', [session.token, window], 220).catch(() => {});
-    }
-
     async _canInsert(session) {
-        if (!this._sameTarget(session))
+        if (!await this._waitForTarget(session))
             return false;
+        const revision = session.focusRevision;
+        if (session.interrupted) {
+            if (!session.resumeEnabled)
+                return false;
+            try {
+                const [verified] = await call(session.owner, 'VerifyOriginalField', '(tt)',
+                    [session.token, windowId(session.window)], 350);
+                return verified && revision === session.focusRevision && this._sameTarget(session);
+            } catch {
+                return false;
+            }
+        }
         if (!session.destinationUnavailable) {
             try {
                 const [safe] = await call(session.owner, 'CheckDestination', '(tt)',
@@ -421,13 +557,13 @@ export default class DelphiScribe extends Extension {
                 session.destinationUnavailable = true;
             }
         }
-        return this._sameTarget(session);
+        return revision === session.focusRevision && this._sameTarget(session);
     }
 
     async _insert(session, rawText) {
         const preceding = await this._precedingText(session);
-        if (!this._sameTarget(session)) {
-            this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+        if (!await this._waitForTarget(session)) {
+            this._suppressPaste(session, 'The original field did not become available.');
             return;
         }
         const text = fitText(rawText, preceding.text);
@@ -437,7 +573,7 @@ export default class DelphiScribe extends Extension {
         const inputFocus = Main.inputMethod.currentFocus;
         if (!session.terminal && typeable && (preceding.verified || inputFocus?.is_focused())) {
             if (!await this._canInsert(session)) {
-                this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                this._suppressPaste(session, 'The original field could not be verified.');
                 return;
             }
             if ((preceding.verified || inputFocus === Main.inputMethod.currentFocus) && this._typeText(text)) {
@@ -460,7 +596,7 @@ export default class DelphiScribe extends Extension {
         if (!plain && formats.length > 1) {
             if (session.terminal && typeable) {
                 if (!await this._canInsert(session)) {
-                    this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+                    this._suppressPaste(session, 'The original field could not be verified.');
                     return;
                 }
                 if (this._typeText(text)) {
@@ -468,7 +604,7 @@ export default class DelphiScribe extends Extension {
                     return;
                 }
             }
-            this._suppressPaste(session, 'This field couldn’t accept dictation while preserving the clipboard. Recover the text with delphiscribe last.');
+            this._suppressPaste(session, 'The editor could not accept the dictation while preserving the clipboard.');
             return;
         }
 
@@ -478,23 +614,23 @@ export default class DelphiScribe extends Extension {
                 previous = await snapshotFormat(selection, selectionType, formats[0]);
             } catch (error) {
                 console.error(error);
-                this._suppressPaste(session, 'Couldn’t preserve the clipboard. Recover the text with delphiscribe last.');
+                this._suppressPaste(session, 'The clipboard could not be preserved.');
                 return;
             }
         } else if (formats.length) {
             const value = await new Promise(resolve => clipboard.get_text(type, (_clipboard, value) => resolve(value)));
             if (value === null) {
-                this._suppressPaste(session, 'Couldn’t preserve the clipboard. Recover the text with delphiscribe last.');
+                this._suppressPaste(session, 'The clipboard could not be preserved.');
                 return;
             }
             previous = this._textSource(value);
         }
         if (!await this._canInsert(session)) {
-            this._suppressPaste(session, 'The destination changed. Recover the text with delphiscribe last.');
+            this._suppressPaste(session, 'The original field could not be verified.');
             return;
         }
         if (generation !== this._clipboardGeneration) {
-            this._suppressPaste(session, 'The clipboard changed. Recover the text with delphiscribe last.');
+            this._suppressPaste(session, 'The clipboard changed before insertion.');
             return;
         }
         const source = this._textSource(text);
@@ -595,6 +731,7 @@ export default class DelphiScribe extends Extension {
         this._stopLevels(this._session);
         this._session.window.disconnect(this._session.closed);
         this._session = null;
+        this._panelStatus.label.text = this._hold ? 'Ready to dictate' : 'Shortcut unavailable';
         this._ungrab(this._escape);
         this._escape = 0;
         this._overlay.hide();

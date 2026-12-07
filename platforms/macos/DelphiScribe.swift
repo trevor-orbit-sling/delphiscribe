@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import ApplicationServices
 import Darwin
+import OSLog
 
 @main
 @MainActor
@@ -29,6 +30,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private let overlay = RecordingOverlay()
     private let shortcut = Shortcut()
+    private let diagnostics = Logger(subsystem: "io.delphiscribe.desktop", category: "dictation")
     private var engine: EngineConnection?
     private var ready = false
     private var microphone: Microphone?
@@ -48,6 +50,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var color = RimColor(rawValue: UserDefaults.standard.string(forKey: "rimColor") ?? "") ?? .ice
     private var particles = UserDefaults.standard.bool(forKey: "particles")
     private var sounds = !UserDefaults.standard.bool(forKey: "muteChimes")
+    private var verboseDiagnostics = UserDefaults.standard.bool(forKey: "verboseDiagnostics")
     private var microphoneChanges: NSObjectProtocol?
     private var applicationChanges: NSObjectProtocol?
     private var screensLocked: NSObjectProtocol?
@@ -56,8 +59,12 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         configureMenu()
         shortcut.shouldStart = { [weak self] in
             guard let self else { return false }
-            return self.ready && self.session == nil && AXIsProcessTrusted() &&
+            let allowed = self.ready && self.session == nil && AXIsProcessTrusted() &&
                 AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            if !allowed {
+                self.diagnose("event=shortcut_ignored ready=\(self.ready) session_active=\(self.session != nil)")
+            }
+            return allowed
         }
         shortcut.active = { [weak self] in self?.session != nil }
         shortcut.onPress = { [weak self] in self?.start() }
@@ -72,7 +79,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.markTargetChanged()
+                self?.markTargetChanged(reason: "session_inactive")
                 self?.finish()
             }
         }
@@ -119,6 +126,9 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(item("Set Up Permissions…", #selector(requestPermissions)))
         menu.addItem(item("Choose Local Model…", #selector(chooseModel)))
         menu.addItem(item("Reload Engine", #selector(reload)))
+        let diagnostics = item("Verbose Diagnostics", #selector(toggleDiagnostics(_:)))
+        diagnostics.state = verboseDiagnostics ? .on : .off
+        menu.addItem(diagnostics)
         menu.addItem(item("Getting Started", #selector(openGuide)))
         menu.addItem(.separator())
         for color in RimColor.allCases {
@@ -192,6 +202,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let model = (env["DELPHISCRIBE_LIVE_MODEL"] ?? UserDefaults.standard.string(forKey: "model"))
             .map { URL(fileURLWithPath: $0) } ?? defaultModel
         guard files.isReadableFile(atPath: model.path) else {
+            diagnose("event=engine_unavailable reason=model_unreadable")
             status.title = "Choose a local speech model"
             return
         }
@@ -200,18 +211,41 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let runtime = env["DELPHISCRIBE_RUNTIME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? Bundle.main.privateFrameworksURL
         guard let executable, let runtime, files.isExecutableFile(atPath: executable.path) else {
+            diagnose("event=engine_unavailable reason=decoder_missing")
             status.title = "The local decoder is missing"
             return
         }
         status.title = "Loading local speech model"
+        diagnose("event=engine_start")
+        let stderrReport: (@Sendable (EngineStderrEvent) -> Void)?
+        if verboseDiagnostics {
+            stderrReport = { [weak self] event in
+                DispatchQueue.main.async {
+                    guard let self, self.engineGeneration == generation else { return }
+                    switch event {
+                    case .receivedOutput:
+                        self.diagnose("event=engine_stderr_output")
+                    case let .finished(bytes, capped):
+                        self.diagnose("event=engine_stderr_finished bytes=\(bytes) capped=\(capped)")
+                    case .readFailed:
+                        self.diagnose("event=engine_stderr_read_failed")
+                    }
+                }
+            }
+        } else {
+            stderrReport = nil
+        }
         do {
-            engine = try EngineConnection(executable: executable, model: model, runtime: runtime) { [weak self] event in
+            engine = try EngineConnection(
+                executable: executable, model: model, runtime: runtime, stderrReport: stderrReport
+            ) { [weak self] event in
                 DispatchQueue.main.async {
                     guard let self, self.engineGeneration == generation else { return }
                     self.receive(event)
                 }
             }
         } catch {
+            diagnose("event=engine_unavailable reason=launch_failed code=\((error as NSError).code)")
             status.title = "The local decoder could not start"
         }
     }
@@ -229,12 +263,16 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func start() {
-        guard session == nil, ready, let engine, let target = DictationTarget() else {
+        guard session == nil, ready, let engine else {
             if ready { status.title = "Focus an accessible text field first" }
             return
         }
         let id = nextID
         nextID = nextID == Int(UInt32.max) ? 1 : nextID + 1
+        guard let target = DictationTarget(report: reporter(for: id)) else {
+            status.title = "Focus an accessible text field first"
+            return
+        }
         session = Session(id: id, target: target)
         nextFrame = target.frame
         targetPoll = 0
@@ -248,12 +286,14 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             }
         } catch {
+            diagnose("event=capture_failed code=\((error as NSError).code)", id: id)
             engine.command("cancel", id: id)
             endSession()
             status.title = error.localizedDescription
             return
         }
         status.title = "Recording locally"
+        diagnose("event=capture_started", id: id)
         play("cabin-call-start")
         draw()
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -270,6 +310,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         microphone = nil
         session?.level = 0
         status.title = "Finishing dictation"
+        diagnose("event=capture_stopped", id: current.id)
         engine?.command("finish", id: current.id)
         play("cabin-call-stop")
     }
@@ -280,6 +321,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         microphone?.stop()
         microphone = nil
         engine?.command("cancel", id: id)
+        diagnose("event=capture_cancelled", id: id)
         endSession()
         refreshReadyStatus()
     }
@@ -288,26 +330,28 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         switch event.event {
         case "ready":
             ready = true
+            diagnose("event=engine_ready")
             attachShortcutIfAllowed()
             refreshReadyStatus()
         case "text":
             guard event.id == session?.id, let current = session else { return }
             if let full = event.full, !full.isEmpty { raw = full }
             if let delta = event.delta, !delta.isEmpty,
-               !(current.mayInsert && current.target.insert(delta)) {
-                session?.needsRecovery = true
-                markTargetChanged()
+               !(current.mayInsert && current.target.insert(delta, report: reporter(for: current.id))) {
+                markTargetChanged(reason: "insertion_refused")
                 status.title = "Dictation available in Copy Last Dictation"
             }
         case "finished":
             guard event.id == session?.id else { return }
             if let text = event.text, !text.isEmpty { raw = text }
             let recover = session?.needsRecovery == true || event.needsRecovery == true
+            diagnose("event=dictation_finished recovery=\(recover) engine_recovery=\(event.needsRecovery == true)", id: event.id)
             endSession()
             refreshReadyStatus()
             if recover { status.title = "Dictation available in Copy Last Dictation" }
         case "error":
             if event.id == nil || event.id == session?.id {
+                diagnose("event=engine_error scope=\(event.id == nil ? "engine" : "session")", id: event.id)
                 session?.recording = false
                 microphone?.stop()
                 microphone = nil
@@ -331,11 +375,14 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func checkTarget() {
-        if let current = session, current.mayInsert, !current.target.isCurrent { markTargetChanged() }
+        guard let current = session, current.mayInsert else { return }
+        let focus = current.target.focusState
+        if focus != .current { markTargetChanged(reason: focus.rawValue) }
     }
 
-    private func markTargetChanged() {
-        guard session != nil else { return }
+    private func markTargetChanged(reason: String) {
+        guard let current = session else { return }
+        if current.mayInsert { diagnose("event=insertion_disabled reason=\(reason)", id: current.id) }
         session?.mayInsert = false
         session?.needsRecovery = true
         overlay.orderOut(nil)
@@ -379,6 +426,25 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sounds.toggle()
         UserDefaults.standard.set(!sounds, forKey: "muteChimes")
         sender.state = sounds ? .on : .off
+    }
+
+    @objc private func toggleDiagnostics(_ sender: NSMenuItem) {
+        verboseDiagnostics.toggle()
+        UserDefaults.standard.set(verboseDiagnostics, forKey: "verboseDiagnostics")
+        sender.state = verboseDiagnostics ? .on : .off
+        diagnose("event=diagnostics_enabled ready=\(ready) accessibility=\(AXIsProcessTrusted()) input_monitoring=\(CGPreflightListenEventAccess()) microphone=\(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)")
+    }
+
+    private func reporter(for id: Int) -> ((String) -> Void)? {
+        guard verboseDiagnostics else { return nil }
+        return { self.diagnose($0, id: id) }
+    }
+
+    private func diagnose(_ message: @autoclosure () -> String, id: Int? = nil) {
+        guard verboseDiagnostics else { return }
+        let session = id.map { String($0) } ?? "-"
+        let line = message()
+        diagnostics.notice("engine=\(self.engineGeneration, privacy: .public) session=\(session, privacy: .public) \(line, privacy: .public)")
     }
 
     @objc private func copyLast() {

@@ -1,9 +1,32 @@
 use eframe::egui::{self, Key, Modifiers};
 
+use crate::settings::Settings;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Target {
     Hold,
     Toggle,
+    Peripheral,
+}
+
+impl Target {
+    pub(super) const ALL: [Self; 3] = [Self::Hold, Self::Toggle, Self::Peripheral];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Hold => "Hold-to-talk shortcut",
+            Self::Toggle => "Start/stop shortcut",
+            Self::Peripheral => "Peripheral shortcut",
+        }
+    }
+
+    pub(super) fn key(self, settings: &Settings) -> Option<&str> {
+        match self {
+            Self::Hold => Some(&settings.hotkey),
+            Self::Toggle => settings.toggle_hotkey.as_deref(),
+            Self::Peripheral => settings.peripheral_hotkey.as_deref(),
+        }
+    }
 }
 
 pub(super) struct Capture {
@@ -54,18 +77,6 @@ pub(super) fn accelerator(key: Key, modifiers: Modifiers) -> Option<String> {
     Some(accelerator)
 }
 
-pub(super) fn label(key: &str) -> String {
-    key.replace("<Primary>", "Ctrl+")
-        .replace("<Ctrl>", "Ctrl+")
-        .replace("<Control>", "Ctrl+")
-        .replace("<Alt>", "Alt+")
-        .replace("<Shift>", "Shift+")
-        .replace("<Super>", "Super+")
-        .replace("Scroll_Lock", "Scroll Lock")
-        .replace("Page_Up", "Page Up")
-        .replace("Page_Down", "Page Down")
-}
-
 pub(super) fn take_key(input: &mut egui::RawInput) -> Option<(Key, Modifiers)> {
     let mut captured = None;
     input.events.retain(|event| match event {
@@ -109,6 +120,6 @@ mod tests {
             accelerator(Key::A, chord).as_deref(),
             Some("<Control><Shift>a")
         );
-        assert_eq!(label("<Control><Shift>a"), "Ctrl+Shift+a");
+        assert_eq!(crate::shortcuts::label("<Control><Shift>a"), "Ctrl+Shift+a");
     }
 }

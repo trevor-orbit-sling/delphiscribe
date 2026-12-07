@@ -29,16 +29,21 @@ const LIMIT: usize = 4096;
 const QUERY_BUDGET: Duration = Duration::from_millis(120);
 const WALK_LIMIT: usize = 128;
 
-type Node = (String, OwnedObjectPath);
+pub type Node = (String, OwnedObjectPath);
 
 /// Read the focused editable belonging to the compositor's target PID.
-pub async fn read(pid: u32, max_chars: usize, whole_field: bool) -> Option<String> {
+pub async fn read(
+    pid: u32,
+    max_chars: usize,
+    whole_field: bool,
+    expected: Option<&Node>,
+) -> Option<String> {
     if pid == 0 || max_chars == 0 {
         return None;
     }
     timeout(
         QUERY_BUDGET,
-        query_context(pid, max_chars.min(LIMIT) as i32, whole_field),
+        query_context(pid, max_chars.min(LIMIT) as i32, whole_field, expected),
     )
     .await
     .ok()
@@ -66,13 +71,42 @@ async fn node_proxy<'a>(
         .await
 }
 
-async fn query_context(pid: u32, max_chars: i32, whole_field: bool) -> Option<String> {
+async fn query_context(
+    pid: u32,
+    max_chars: i32,
+    whole_field: bool,
+    expected: Option<&Node>,
+) -> Option<String> {
     let bus = accessibility_bus().await.ok()?;
-    let registry = Proxy::new(&bus, "org.a11y.atspi.Registry", ROOT, ACCESSIBLE)
+    let node = focused_node(&bus, pid).await?;
+    if expected.is_some_and(|expected| expected != &node) {
+        return None;
+    }
+    read_text(&bus, &node, max_chars, whole_field).await
+}
+
+pub async fn focused_field(pid: u32) -> Option<Node> {
+    if pid == 0 {
+        return None;
+    }
+    timeout(QUERY_BUDGET, async {
+        let bus = accessibility_bus().await.ok()?;
+        let node = focused_node(&bus, pid).await?;
+        let accessible = node_proxy(&bus, &node, ACCESSIBLE).await.ok()?;
+        let role: u32 = accessible.call("GetRole", &()).await.ok()?;
+        let states: Vec<u32> = accessible.call("GetState", &()).await.ok()?;
+        (role != PASSWORD_TEXT && is_focused_editable(&states)).then_some(node)
+    })
+    .await
+    .ok()?
+}
+
+async fn focused_node(bus: &Connection, pid: u32) -> Option<Node> {
+    let registry = Proxy::new(bus, "org.a11y.atspi.Registry", ROOT, ACCESSIBLE)
         .await
         .ok()?;
     let apps: Vec<Node> = registry.call("GetChildren", &()).await.ok()?;
-    let dbus = DBusProxy::new(&bus).await.ok()?;
+    let dbus = DBusProxy::new(bus).await.ok()?;
     let mut target = None;
     for app in apps {
         let Ok(name) = BusName::try_from(app.0.as_str()) else {
@@ -89,12 +123,11 @@ async fn query_context(pid: u32, max_chars: i32, whole_field: bool) -> Option<St
     }
 
     let app = target?;
-    let node = match collection_focus(&bus, &app).await {
-        Ok(matches) if matches.len() == 1 && matches[0].0 == app.0 => matches.into_iter().next()?,
+    match collection_focus(bus, &app).await {
+        Ok(matches) if matches.len() == 1 && matches[0].0 == app.0 => matches.into_iter().next(),
         // GTK4, for example, exposes Accessible without implementing Collection.
-        _ => tree_focus(&bus, app).await?,
-    };
-    read_text(&bus, &node, max_chars, whole_field).await
+        _ => tree_focus(bus, app).await,
+    }
 }
 
 async fn collection_focus(bus: &Connection, app: &Node) -> zbus::Result<Vec<Node>> {

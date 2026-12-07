@@ -23,11 +23,15 @@ Exec="$exec_path" settings
 Icon=org.delphiscribe.DelphiScribe
 Terminal=false
 Categories=Utility;Accessibility;
-Actions=LearnedWords;
+Actions=LearnedWords;History;
 
 [Desktop Action LearnedWords]
 Name=Learned words
 Exec="$exec_path" settings --words
+
+[Desktop Action History]
+Name=History
+Exec="$exec_path" settings --history
 EOF_DESKTOP
 chmod 644 "$launcher"
 mv -f -- "$launcher" "$applications/org.delphiscribe.DelphiScribe.desktop"

@@ -53,6 +53,7 @@ export class Overlay {
         this._feedback = true;
         this._wave = new RecordingWave();
         this._palette = DEFAULT_PALETTE;
+        this._tint = null;
         const xdgConfig = GLib.getenv('XDG_CONFIG_HOME');
         const config = xdgConfig && GLib.path_is_absolute(xdgConfig)
             ? xdgConfig : GLib.build_filenamev([GLib.get_home_dir(), '.config']);
@@ -84,18 +85,32 @@ export class Overlay {
         this._loadAppearance();
     }
 
+    _ink() {
+        return this._tint ?? this._palette;
+    }
+
     _actor(name) {
         const actor = new St.DrawingArea({name, reactive: false, can_focus: false, visible: false});
         Main.layoutManager.addChrome(actor, {trackFullscreen: false});
         return actor;
     }
 
-    show(window, phase) {
+    /**
+     * Show the outline for `window`. `tint` names a palette that overrides the
+     * user's colour, such as amber while editing, until the overlay hides.
+     */
+    show(window, phase, {tint = null} = {}) {
         if (window !== this._window) {
             this.hide();
             this._window = window;
             this._windowSignals = ['position-changed', 'size-changed']
                 .map(signal => window.connect(signal, () => this._layout()));
+        }
+        const ink = tint ? OVERLAY_PALETTES.get(tint) ?? null : null;
+        if (ink !== this._tint) {
+            this._tint = ink;
+            this._frame.queue_repaint();
+            this._trace.queue_repaint();
         }
         if (phase === 'recording' && this._phase !== 'recording')
             this._loadAppearance();
@@ -153,6 +168,7 @@ export class Overlay {
         this._windowSignals = [];
         this._window = null;
         this._phase = 'idle';
+        this._tint = null;
         this._frame.hide();
         this.clearTranscript();
         this._stopMotion();
@@ -332,16 +348,16 @@ export class Overlay {
         const gradientWidth = frameWidth - 2 * INSET;
         switch (this._style) {
         case 'silk':
-            this._wave.drawSilk(canvas, width, WAVE_BASELINE, this._palette, gradientLeft, gradientWidth);
+            this._wave.drawSilk(canvas, width, WAVE_BASELINE, this._ink(), gradientLeft, gradientWidth);
             break;
         case 'embers':
-            this._wave.drawEmbers(canvas, width, height, this._palette, this._radius);
+            this._wave.drawEmbers(canvas, width, height, this._ink(), this._radius);
             break;
         case 'pills':
-            this._wave.drawPills(canvas, width, height, this._palette);
+            this._wave.drawPills(canvas, width, height, this._ink());
             break;
         default:
-            this._wave.draw(canvas, width, WAVE_BASELINE, this._palette, gradientLeft, gradientWidth);
+            this._wave.draw(canvas, width, WAVE_BASELINE, this._ink(), gradientLeft, gradientWidth);
         }
         canvas.$dispose();
     }
@@ -351,7 +367,7 @@ export class Overlay {
             return;
         const canvas = actor.get_context();
         canvas.translate(-x, -y);
-        this._wave.drawPulse(canvas, this._pulseOutline, this._palette);
+        this._wave.drawPulse(canvas, this._pulseOutline, this._ink());
         canvas.$dispose();
     }
 
@@ -367,7 +383,7 @@ export class Overlay {
         const outline = () => roundedOutline(canvas, inset, inset, right, bottom, this._radius);
         outline();
         for (let spread = 20; spread >= 4; spread -= 2) {
-            setInk(canvas, this._palette.rimGlow, spread >= 14 ? 0.03 : 0.06, inset, inkWidth);
+            setInk(canvas, this._ink().rimGlow, spread >= 14 ? 0.03 : 0.06, inset, inkWidth);
             canvas.setLineWidth(spread);
             canvas.strokePreserve();
         }
@@ -375,7 +391,7 @@ export class Overlay {
         // Draw the rim on its own layer so it can fade out where the trace takes over.
         canvas.pushGroup();
         outline();
-        setInk(canvas, this._palette.rim, 1, inset, inkWidth);
+        setInk(canvas, this._ink().rim, 1, inset, inkWidth);
         canvas.setLineWidth(2);
         canvas.stroke();
         if (this._gap) {

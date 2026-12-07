@@ -1,8 +1,9 @@
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -14,16 +15,17 @@ use zbus::{fdo, interface, message::Header};
 use crate::{
     app_styles::Destination,
     audio::Recording,
+    edit::{self, LastInsertion, Target},
     history::{self, History},
-    learned, live,
-    models::{Engine, Transcript},
+    learned, live, model_store,
+    models::{Engine, Normalizer, Transcript},
     phrase_cleanup,
     profile::{BrowserCategory, BrowserContext, BrowserMessage, Profile},
     recovery::Recovery,
     settings::{CleanupContext, Settings},
     snippets::{self, Snippet},
     sounds::{ChimeSet, Cue, Sounds},
-    surrounding,
+    surrounding, tips,
     vocabulary::Vocabulary,
 };
 
@@ -62,6 +64,13 @@ struct Session {
     field: watch::Receiver<Option<Option<surrounding::Node>>>,
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
+    /// Present for a voice edit: what to rewrite and, once known, the result.
+    edit: Option<Mutex<EditState>>,
+}
+
+struct EditState {
+    target: Target,
+    rewritten: Option<String>,
 }
 
 impl Session {
@@ -126,6 +135,83 @@ struct State {
     last: Transcript,
     completed: String,
     sounds: Sounds,
+    /// The window and field of the latest finished dictation, for editing it.
+    last_field: Option<(u64, surrounding::Node)>,
+}
+
+/// Where to find the model and server for voice editing.
+pub struct EditorConfig {
+    pub llama: PathBuf,
+    pub model_dir: Option<PathBuf>,
+    /// A cleanup model chosen on the command line, which editing also uses.
+    pub model: Option<PathBuf>,
+    pub cpu: bool,
+}
+
+/// Stop an editing worker that has been idle this long, to free its memory.
+const EDITOR_IDLE: Duration = Duration::from_secs(15 * 60);
+
+/// Starts the local model for voice editing on first use and keeps it while
+/// edits keep coming.
+struct Editor {
+    config: EditorConfig,
+    worker: tokio::sync::Mutex<Option<Arc<Normalizer>>>,
+    used: Mutex<Instant>,
+    reaper: AtomicBool,
+}
+
+impl Editor {
+    fn weights(&self) -> Option<PathBuf> {
+        self.config.model.clone().or_else(|| {
+            let dir = self.config.model_dir.as_ref()?;
+            model_store::edit_model(dir).map(|model| dir.join(model.filename))
+        })
+    }
+
+    /// The running worker for the current edit model, started if needed. A
+    /// cleanup worker already running the same model is shared.
+    async fn get(self: &Arc<Self>, shared: Option<Arc<Normalizer>>) -> Result<Arc<Normalizer>> {
+        let weights = self.weights().context(edit::NO_MODEL)?;
+        let weights = weights.canonicalize().context("locate the edit model")?;
+        *self.used.lock().unwrap() = Instant::now();
+        let mut slot = self.worker.lock().await;
+        if let Some(worker) = slot.as_ref().filter(|worker| worker.model() == weights) {
+            return Ok(Arc::clone(worker));
+        }
+        let worker = match shared.filter(|worker| worker.model() == weights) {
+            Some(worker) => worker,
+            None => {
+                let llama = self.config.llama.clone();
+                let cpu = self.config.cpu;
+                let began = Instant::now();
+                let worker = tokio::task::spawn_blocking(move || {
+                    Normalizer::start_for_editing(&llama, &weights, cpu)
+                })
+                .await
+                .context("start the edit model")??;
+                eprintln!(
+                    "timing: edit model ready in {} ms",
+                    began.elapsed().as_millis()
+                );
+                Arc::new(worker)
+            }
+        };
+        *slot = Some(Arc::clone(&worker));
+        drop(slot);
+        if !self.reaper.swap(true, Ordering::Relaxed) {
+            let editor = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(EDITOR_IDLE / 3).await;
+                    let idle = editor.used.lock().unwrap().elapsed();
+                    if idle >= EDITOR_IDLE && editor.worker.lock().await.take().is_some() {
+                        eprintln!("Stopped the idle edit model.");
+                    }
+                }
+            });
+        }
+        Ok(worker)
+    }
 }
 
 pub struct DictationService {
@@ -135,8 +221,9 @@ pub struct DictationService {
     live: bool,
     recovery: Option<Recovery>,
     hotkey: String,
-    toggle_hotkey: Option<String>,
+    edit_hotkey: String,
     peripheral_hotkey: Option<String>,
+    editor: Arc<Editor>,
     device_override: Option<String>,
     settings: Mutex<RuntimeSettings>,
 }
@@ -163,6 +250,7 @@ impl DictationService {
         settings: Settings,
         hotkey: String,
         device_override: Option<String>,
+        editor: EditorConfig,
     ) -> Result<Self> {
         let cleanup_available = engine.cleanup_available();
         let live = engine.live;
@@ -174,8 +262,14 @@ impl DictationService {
             live,
             recovery: None,
             hotkey,
-            toggle_hotkey: settings.toggle_hotkey.clone(),
+            edit_hotkey: settings.edit_key().to_owned(),
             peripheral_hotkey: settings.peripheral_hotkey.clone(),
+            editor: Arc::new(Editor {
+                config: editor,
+                worker: tokio::sync::Mutex::new(None),
+                used: Mutex::new(Instant::now()),
+                reaper: AtomicBool::new(false),
+            }),
             device_override,
             settings: Mutex::new(RuntimeSettings {
                 settings,
@@ -195,6 +289,7 @@ impl DictationService {
         window: u64,
         pid: u32,
         sender: &str,
+        edit: Option<Target>,
     ) -> Result<(u64, String)> {
         anyhow::ensure!(window != 0, "A focused window is required");
         let mut state = self.state.lock().unwrap();
@@ -202,18 +297,28 @@ impl DictationService {
             matches!(state.operation, Operation::Idle),
             "A dictation is already active"
         );
-        let (settings, vocabulary) = {
+        let (mut settings, vocabulary) = {
             let mut active = self.settings.lock().unwrap();
             if let Err(error) = active.reload() {
                 eprintln!("Couldn’t reload DelphiScribe settings ({error:#}).");
             }
             (active.settings.clone(), Arc::clone(&active.vocabulary))
         };
+        // An edit instruction is transcribed literally, in one piece, and is
+        // never saved as a dictation or expanded as a snippet.
+        let editing = edit.is_some();
+        if editing {
+            settings.auto_insert = false;
+            settings.save_history = false;
+            settings.live_corrections = false;
+            settings.suggest_words = false;
+            settings.snippets.clear();
+        }
         let context = BrowserContext::is_browser(app)
             .then_some(state.browser.as_ref())
             .flatten()
             .and_then(BrowserContext::fresh);
-        let profile = if self.live {
+        let profile = if self.live || editing {
             Profile::Literal
         } else {
             let destination = context.map_or_else(
@@ -229,7 +334,7 @@ impl DictationService {
             .or(settings.device.as_deref());
         let (segments, receiver) = mpsc::unbounded_channel();
         let live_corrections = self.live && settings.live_corrections;
-        let continuous = self.live && !live_corrections;
+        let continuous = self.live && !live_corrections && !editing;
         let audio = if continuous {
             Recording::start_live(device, segments.clone())?
         } else if settings.auto_insert {
@@ -252,6 +357,12 @@ impl DictationService {
             field: capture_field(pid),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
+            edit: edit.map(|target| {
+                Mutex::new(EditState {
+                    target,
+                    rewritten: None,
+                })
+            }),
         });
         let sound_volume = if settings.sounds {
             settings.sound_volume
@@ -342,6 +453,60 @@ impl DictationService {
         })
     }
 
+    /// Stop recording and wait for the transcription. The operation stays
+    /// `Processing` until the caller sets it back to `Idle`.
+    async fn stop(&self, token: u64) -> fdo::Result<Stopped> {
+        let active = {
+            let mut state = self.state.lock().unwrap();
+            let Operation::Recording(active) = &state.operation else {
+                return Err(failed("Recording is no longer active"));
+            };
+            if active.session.token != token {
+                return Err(failed("Recording is no longer active"));
+            }
+            let session = Arc::clone(&active.session);
+            match std::mem::replace(&mut state.operation, Operation::Processing(session)) {
+                Operation::Recording(active) => *active,
+                _ => unreachable!(),
+            }
+        };
+        let Active {
+            session,
+            audio,
+            segments,
+            worker,
+            sound_volume,
+            chime_set,
+        } = active;
+        let capture = tokio::task::spawn_blocking(move || audio.finish())
+            .await
+            .context("finish microphone capture")
+            .and_then(|result| result);
+        if sound_volume > 0 && !session.cancelled.load(Ordering::Relaxed) {
+            self.state
+                .lock()
+                .unwrap()
+                .sounds
+                .play(Cue::Stop, chime_set, sound_volume);
+        }
+        let capture_error = match capture {
+            Ok(capture) => {
+                if !capture.samples.is_empty() {
+                    let _ = segments.send(capture.samples);
+                }
+                capture.issue
+            }
+            Err(error) => Some(error),
+        };
+        drop(segments);
+        let worker_error = worker.await.err();
+        Ok(Stopped {
+            session,
+            capture_error,
+            worker_error,
+        })
+    }
+
     fn owned_session(&self, token: u64, sender: &str) -> Option<Arc<Session>> {
         let session = self.state.lock().unwrap().latest_session.clone()?;
         (session.token == token
@@ -352,14 +517,33 @@ impl DictationService {
     }
 }
 
+struct Stopped {
+    session: Arc<Session>,
+    capture_error: Option<anyhow::Error>,
+    worker_error: Option<tokio::task::JoinError>,
+}
+
+fn sender_name<'a>(header: &'a Header<'_>) -> &'a str {
+    header
+        .sender()
+        .map(|name| name.as_str())
+        .unwrap_or_default()
+}
+
 #[interface(name = "org.delphiscribe.DelphiScribe")]
 impl DictationService {
     fn config(&self) -> &str {
         &self.hotkey
     }
 
+    /// Every key now starts and stops on a tap, so there is no separate
+    /// start/stop key. Kept empty for older extensions.
     fn toggle_shortcut(&self) -> &str {
-        self.toggle_hotkey.as_deref().unwrap_or_default()
+        ""
+    }
+
+    fn edit_shortcut(&self) -> &str {
+        &self.edit_hotkey
     }
 
     fn peripheral_shortcut(&self) -> &str {
@@ -367,7 +551,8 @@ impl DictationService {
     }
 
     fn start(&self, app: &str, window: u64) -> fdo::Result<(u64, String)> {
-        self.start_recording(app, window, 0, "").map_err(failed)
+        self.start_recording(app, window, 0, "", None)
+            .map_err(failed)
     }
 
     /// Start recording and reply at once. The original field is captured in the
@@ -383,8 +568,247 @@ impl DictationService {
             .sender()
             .map(|name| name.as_str())
             .unwrap_or_default();
-        self.start_recording(app, window, pid, sender)
+        self.start_recording(app, window, pid, sender, None)
             .map_err(failed)
+    }
+
+    /// Start recording a voice edit instruction. Finds the text to edit first:
+    /// the selection, or the text the extension last inserted in this window
+    /// (`last_window`, `last_text`) when it still ends at the caret. Returns the
+    /// token, `selection` or `last`, the word count, and an empty problem; or a
+    /// zero token with the problem to show.
+    async fn start_edit(
+        &self,
+        app: &str,
+        window: u64,
+        pid: u32,
+        last_window: u64,
+        last_text: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> (u64, String, u32, String) {
+        let problem = |message: &str| (0, String::new(), 0, message.to_owned());
+        if self.editor.weights().is_none() {
+            return problem(edit::NO_MODEL);
+        }
+        let last = {
+            let state = self.state.lock().unwrap();
+            if !matches!(state.operation, Operation::Idle) {
+                return problem("Finish the current dictation first.");
+            }
+            state
+                .last_field
+                .clone()
+                .filter(|(field_window, _)| last_window != 0 && *field_window == last_window)
+                .map(|(window, field)| LastInsertion {
+                    window,
+                    field,
+                    text: last_text.to_owned(),
+                })
+        };
+        let started = Instant::now();
+        let Some(field) = surrounding::snapshot(
+            pid,
+            edit::last_insertion_chars(last.as_ref()),
+            edit::MAX_TARGET_CHARS,
+        )
+        .await
+        else {
+            return problem(edit::NO_FIELD);
+        };
+        let target = match edit::choose_target(window, &field, last.as_ref()) {
+            Ok(target) => target,
+            Err(message) => return problem(message),
+        };
+        eprintln!(
+            "timing: edit target ({}) found in {} ms",
+            target.kind.name(),
+            started.elapsed().as_millis()
+        );
+        let kind = target.kind.name().to_owned();
+        let words = u32::try_from(target.words()).unwrap_or(u32::MAX);
+        match self.start_recording(app, window, pid, sender_name(&header), Some(target)) {
+            Ok((token, _)) => {
+                // Load the model while the instruction is spoken.
+                let editor = Arc::clone(&self.editor);
+                let shared = self.engine.lock().unwrap().normalizer();
+                tokio::spawn(async move {
+                    if let Err(error) = editor.get(shared).await {
+                        eprintln!("Couldn’t start the edit model ({error:#}).");
+                    }
+                });
+                (token, kind, words, String::new())
+            }
+            Err(error) => problem(&format!("Couldn’t start recording. {error}")),
+        }
+    }
+
+    /// Stop the instruction, transcribe it literally and rewrite the target.
+    /// Returns the instruction, the original text and the replacement.
+    async fn finish_edit(
+        &self,
+        token: u64,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<(String, String, String)> {
+        let received = Instant::now();
+        if self
+            .owned_session(token, sender_name(&header))
+            .is_none_or(|session| session.edit.is_none())
+        {
+            return Err(failed("This edit is no longer active."));
+        }
+        let Stopped {
+            session,
+            capture_error,
+            worker_error,
+        } = self.stop(token).await?;
+        let instruction = {
+            let mut state = self.state.lock().unwrap();
+            state.operation = Operation::Idle;
+            if session.cancelled.load(Ordering::Relaxed) {
+                return Err(failed("Editing was cancelled."));
+            }
+            let progress = session.progress.lock().unwrap();
+            let instruction = progress.transcript.raw.trim().to_owned();
+            if instruction.is_empty() {
+                if let Some(error) = capture_error.as_ref().or(progress.error.as_ref()) {
+                    eprintln!("Couldn’t hear the edit instruction ({error:#}).");
+                } else if let Some(error) = worker_error {
+                    eprintln!("Couldn’t transcribe the edit instruction ({error:#}).");
+                }
+                return Err(failed(edit::NO_INSTRUCTION));
+            }
+            instruction
+        };
+        let target = session
+            .edit
+            .as_ref()
+            .map(|edit| edit.lock().unwrap().target.clone())
+            .ok_or_else(|| failed("This edit is no longer active."))?;
+        let shared = self.engine.lock().unwrap().normalizer();
+        let worker = self.editor.get(shared).await.map_err(|error| {
+            eprintln!("Couldn’t start the edit model ({error:#}).");
+            if self.editor.weights().is_none() {
+                failed(edit::NO_MODEL)
+            } else {
+                failed("The edit model couldn’t start. Nothing was changed.")
+            }
+        })?;
+        let began = Instant::now();
+        let (spoken, original) = (instruction.clone(), target.text.clone());
+        let rewritten = tokio::task::spawn_blocking(move || worker.edit(&spoken, &original))
+            .await
+            .map_err(failed)?
+            .map_err(|error| {
+                eprintln!("Rewrite failed ({error:#}).");
+                let timed_out = error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout);
+                failed(if timed_out {
+                    "The rewrite took too long. Nothing was changed."
+                } else {
+                    "The rewrite didn’t work. Nothing was changed."
+                })
+            })?;
+        eprintln!(
+            "timing: rewrote {} chars to {} in {} ms ({} ms after FinishEdit)",
+            target.text.chars().count(),
+            rewritten.chars().count(),
+            began.elapsed().as_millis(),
+            received.elapsed().as_millis()
+        );
+        if session.cancelled.load(Ordering::Relaxed) {
+            return Err(failed("Editing was cancelled."));
+        }
+        if let Some(edit) = &session.edit {
+            edit.lock().unwrap().rewritten = Some(rewritten.clone());
+        }
+        Ok((instruction, target.text, rewritten))
+    }
+
+    /// Check the edit target before replacing it. `target`: the field still
+    /// holds it unchanged. `selected`: exactly the target is selected now.
+    async fn verify_edit(
+        &self,
+        token: u64,
+        window: u64,
+        stage: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> bool {
+        let Some(session) = self.owned_session(token, sender_name(&header)) else {
+            return false;
+        };
+        let Some(target) = session
+            .edit
+            .as_ref()
+            .map(|edit| edit.lock().unwrap().target.clone())
+        else {
+            return false;
+        };
+        let started = Instant::now();
+        let Some(now) = surrounding::snapshot(
+            session.pid,
+            target.text.chars().count(),
+            edit::MAX_TARGET_CHARS,
+        )
+        .await
+        else {
+            return false;
+        };
+        let verified = match stage {
+            "target" => edit::target_unchanged(&target, window, &now),
+            "selected" => edit::ready_to_replace(&target, window, &now),
+            _ => false,
+        };
+        eprintln!(
+            "timing: edit {stage} check {} in {} ms",
+            if verified { "passed" } else { "failed" },
+            started.elapsed().as_millis()
+        );
+        verified
+    }
+
+    /// The extension replaced the text. Keep the original in History when
+    /// history is on, and make the new text the one Copy last dictation copies.
+    async fn edit_applied(&self, token: u64, #[zbus(header)] header: Header<'_>) -> bool {
+        let Some(session) = self.owned_session(token, sender_name(&header)) else {
+            return false;
+        };
+        let Some((target, rewritten)) = session.edit.as_ref().and_then(|edit| {
+            let edit = edit.lock().unwrap();
+            Some((edit.target.clone(), edit.rewritten.clone()?))
+        }) else {
+            return false;
+        };
+        let original = target.text;
+        let rewritten = rewritten.trim().to_owned();
+        {
+            // The rewrite is now the latest text DelphiScribe put in this
+            // field, so the edit key can refine it again.
+            let mut state = self.state.lock().unwrap();
+            state.completed.clone_from(&rewritten);
+            state.last_field = Some((target.window, target.field));
+        }
+        let entry = history::Entry::new(original.trim().to_owned(), rewritten);
+        let saved = tokio::task::spawn_blocking(|| History::new()?.save_if_enabled(entry))
+            .await
+            .context("Run history checkpoint")
+            .and_then(|result| result);
+        if let Err(error) = saved {
+            eprintln!("Couldn’t save the edit to history ({error:#}).");
+        }
+        true
+    }
+
+    /// Whether to show the tip after a successful insertion. Counts each tip.
+    async fn insertion_tip(&self) -> bool {
+        tokio::task::spawn_blocking(|| tips::take_insert_tip(&Settings::load()?))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+            .unwrap_or_else(|error| {
+                eprintln!("Couldn’t read the insertion tip count ({error:#}).");
+                false
+            })
     }
 
     /// Reply once the original field capture has finished, with whether a field
@@ -511,54 +935,28 @@ impl DictationService {
     async fn finish(&self, token: u64, window: u64) -> fdo::Result<(String, bool)> {
         let received = Instant::now();
         eprintln!("timing: Finish received");
-        let active = {
-            let mut state = self.state.lock().unwrap();
-            let Operation::Recording(active) = &state.operation else {
-                return Err(failed("Recording is no longer active"));
-            };
-            if active.session.token != token {
-                return Err(failed("Recording is no longer active"));
-            }
-            let session = Arc::clone(&active.session);
-            match std::mem::replace(&mut state.operation, Operation::Processing(session)) {
-                Operation::Recording(active) => *active,
-                _ => unreachable!(),
-            }
-        };
-        let Active {
-            session,
-            audio,
-            segments,
-            worker,
-            sound_volume,
-            chime_set,
-        } = active;
-        let capture = tokio::task::spawn_blocking(move || audio.finish())
-            .await
-            .context("finish microphone capture")
-            .and_then(|result| result);
-        if sound_volume > 0 && !session.cancelled.load(Ordering::Relaxed) {
-            self.state
-                .lock()
-                .unwrap()
-                .sounds
-                .play(Cue::Stop, chime_set, sound_volume);
-        }
-        let capture_error = match capture {
-            Ok(capture) => {
-                if !capture.samples.is_empty() {
-                    let _ = segments.send(capture.samples);
+        let is_edit = {
+            let state = self.state.lock().unwrap();
+            match &state.operation {
+                Operation::Recording(active) if active.session.token == token => {
+                    active.session.edit.is_some()
                 }
-                capture.issue
+                _ => false,
             }
-            Err(error) => Some(error),
         };
-        drop(segments);
-        let worker_error = worker.await.err();
+        if is_edit {
+            return Err(failed("Use FinishEdit for a voice edit"));
+        }
+        let Stopped {
+            session,
+            capture_error,
+            worker_error,
+        } = self.stop(token).await?;
         eprintln!(
             "timing: transcription done {} ms after Finish received",
             received.elapsed().as_millis()
         );
+        let field = session.field.borrow().clone().flatten();
         let (result, entry) = {
             let mut state = self.state.lock().unwrap();
             state.operation = Operation::Idle;
@@ -582,6 +980,7 @@ impl DictationService {
                 }
                 state.last = transcript.clone();
                 state.completed.clone_from(&transcript.text);
+                state.last_field = field.map(|field| (session.window, field));
                 let entry = session
                     .save_history
                     .then(|| history::Entry::new(transcript.raw.clone(), transcript.text.clone()));
@@ -1066,6 +1465,7 @@ mod tests {
             field: capture_field(0),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
+            edit: None,
         };
         let vocabulary = Vocabulary::default();
         let mut state = State::default();
@@ -1136,6 +1536,7 @@ mod tests {
             field: capture_field(0),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress::default()),
+            edit: None,
         }
     }
 

@@ -708,7 +708,7 @@ async fn report_shortcuts(bus: &SessionBus) {
         }
     };
     println!("Shortcuts       {}", running.summary());
-    let Ok(saved) = Settings::load() else {
+    let Ok((saved, _)) = Settings::load_resolved(&shortcuts::KeyEnvironment::read()) else {
         println!("                Couldn’t compare with the saved settings.");
         return;
     };
@@ -724,7 +724,7 @@ async fn report_shortcuts(bus: &SessionBus) {
                 "                Saved shortcuts differ. {}",
                 shortcuts::summary(
                     &saved.hotkey,
-                    Some(saved.toggle_hotkey.as_deref().unwrap_or_default()),
+                    saved.edit_hotkey.as_deref(),
                     saved.peripheral_hotkey.as_deref(),
                 ),
             );

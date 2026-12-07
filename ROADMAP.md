@@ -278,6 +278,8 @@ otherwise → show the rewrite for copying
 
 **Proof method.** Drive the command with a local model, cancel it, exercise a changed selection, and verify insertion and recovery in the native editor.
 
+**Status (December 7, 2026, branch `voice-editing`).** Built for GNOME. Every key now starts and stops on a tap (under 300 ms) or records while held. The old start/stop key becomes the edit key when no edit key is saved. Fresh installs detect keys the keyboard has and GNOME does not use. The edit key rewrites the selection, or the last dictation when the field still ends with exactly that text at the caret. The service checks the same window, field and text before and after selecting, and the preview offers Copy when it cannot. Unit tests cover these rules, the prompt and reply checks, and the key gestures. `evals/README.md` records rewrite outputs and timings. The live GNOME checks are still to do.
+
 ### 4. Personal styles, snippets, and corrections
 
 **User story.** I can use the right style in each app, remember common phrases, and fix a spelling for future dictation.

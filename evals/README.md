@@ -20,3 +20,29 @@ WER and CER ignore case and punctuation while retaining accent marks and writing
 | Focus and clipboard | Switch targets, close a window, use a terminal, and start with an image on the clipboard. Check that text never lands in a new target and that the clipboard remains intact. |
 | Start/stop and cancellation | Try a short tap, a long session, repeated toggles, and Escape. Check that the recording ends promptly and only one session owns the microphone. |
 | Recording feedback | Speak quietly and loudly, then pause. Check the glow is visible outside the correct window, lets pointer events pass, and stays steady with desktop animations disabled. |
+
+## Cleanup
+
+Cases tagged `cleanup` use the Clean or Email style. They check filler words, spoken corrections, spoken lists, and that names, numbers, negation, questions, and instructions survive. Run them with the cleanup model chosen in **Models**, or pass another GGUF through `DELPHISCRIBE_CLEANUP`:
+
+```sh
+./scripts/eval-dictation --tag cleanup
+DELPHISCRIBE_CLEANUP=/path/to/model.gguf ./scripts/eval-dictation --tag cleanup
+./scripts/eval-dictation --profile clean --case english-message   # an older fixture through cleanup
+```
+
+`must_include` accepts a list of alternatives, `must_not_include_words` matches whole words, and `max_cleanup_ms: 0` checks that cleanup was skipped. To time the cleanup step alone, pipe one phrase per line into `delphiscribe cleanup-text`. It prints JSON lines with the rule-cleaned text, the model reply, and `cleanup_ms`.
+
+Results on December 7, 2026, with Cohere Transcribe and llama.cpp b12898 on a Radeon RX 7600 XT (Vulkan):
+
+| Cleanup | Cleanup cases passed | Older fixtures with `--profile clean` | Cleanup time per phrase |
+| --- | --- | --- | --- |
+| None (before this change) | 5 of 15 | 6 of 6 | 0 ms |
+| Rules only (model Off) | 9 of 15 | 6 of 6 | 0 ms |
+| Granite 4.0 1B Q4_K_M (default) | 15 of 15 | 6 of 6 | median 108 ms, p90 177 ms |
+| Qwen3 4B Instruct 2507 Q4_K_M | 15 of 15 | 6 of 6 | median 172 ms, p90 291 ms |
+| Qwen3 1.7B Q4_K_M (not shipped) | 12 of 15 | 6 of 6 | median about 100 ms |
+
+Timings come from 36 text phrases with a median of 10.5 words. On the CPU, Granite 4.0 1B took a median of 380 ms and a p90 of 560 ms. Qwen3 1.7B missed a mid-sentence time correction, an ordinal list, and "like" as filler, so Granite 4.0 1B became the small model. Granite 3.3 2B also passed every case but is 1.55 GB.
+
+The service rejects a model reply that adds words, changes a number or pronoun, or drops a name, number, negation, or most of the text without a spoken correction. It then keeps the rule-cleaned text. A rejected reply appears as `(fallback)` in the report.

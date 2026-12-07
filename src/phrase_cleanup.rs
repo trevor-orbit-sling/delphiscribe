@@ -61,6 +61,9 @@ pub fn remove_fillers(phrase: &str) -> Cow<'_, str> {
                 {
                     previous.truncate(previous.trim_end_matches([',', ';']).len());
                     previous.push(stop);
+                } else if token.ends_with(',') && previous.ends_with(',') {
+                    // "do not, um, cancel" reads "do not cancel".
+                    previous.pop();
                 }
                 capitalize = previous.ends_with(['.', '!', '?']);
             }
@@ -108,13 +111,17 @@ mod tests {
     fn removes_hesitation_sounds_only() {
         assert_eq!(
             remove_fillers("Um, so I think, uh, we should go."),
-            "So I think, we should go."
+            "So I think we should go."
         );
         assert_eq!(
             remove_fillers("Meet at two. Uh. Then lunch."),
             "Meet at two. Then lunch."
         );
         assert_eq!(remove_fillers("I'll go, um."), "I'll go.");
+        assert_eq!(
+            remove_fillers("Please do not, uhm, cancel it."),
+            "Please do not cancel it."
+        );
         assert_eq!(
             remove_fillers("Hmm, let me check. Umm, okay."),
             "Let me check. Okay."

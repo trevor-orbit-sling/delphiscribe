@@ -1,9 +1,11 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
+    sync::LazyLock,
     time::Duration,
 };
 
-use tokio::time::timeout;
+use tokio::{sync::Mutex, time::timeout};
 use zbus::{
     Connection, Proxy,
     connection::Builder,
@@ -50,11 +52,106 @@ pub async fn read(
     .flatten()
 }
 
+/// One accessibility bus connection shared by every lookup. Opening it costs a
+/// session bus connection, a `GetAddress` call and a second connection, which is
+/// most of a lookup's time when done on every key release.
+static BUS: LazyLock<Reusable<Connection>> = LazyLock::new(Reusable::default);
+
+/// Holds a value that is expensive to create, such as a bus connection, and
+/// replaces it only after a caller reports it broken.
+struct Reusable<T> {
+    slot: Mutex<Slot<T>>,
+}
+
+struct Slot<T> {
+    created: u64,
+    current: Option<(u64, T)>,
+}
+
+impl<T> Default for Reusable<T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(Slot {
+                created: 0,
+                current: None,
+            }),
+        }
+    }
+}
+
+impl<T: Clone> Reusable<T> {
+    /// Return the cached value and its generation, creating it when absent.
+    async fn get<E, F>(&self, create: impl FnOnce() -> F) -> Result<(u64, T), E>
+    where
+        F: Future<Output = Result<T, E>>,
+    {
+        let mut slot = self.slot.lock().await;
+        if let Some((generation, value)) = slot.current.as_ref() {
+            return Ok((*generation, value.clone()));
+        }
+        let value = create().await?;
+        slot.created += 1;
+        slot.current = Some((slot.created, value.clone()));
+        Ok((slot.created, value))
+    }
+
+    /// Drop the cached value if it is still the one the caller saw fail, so a
+    /// newer replacement created by another caller survives.
+    async fn discard(&self, generation: u64) {
+        let mut slot = self.slot.lock().await;
+        if slot
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            slot.current = None;
+        }
+    }
+}
+
 async fn accessibility_bus() -> zbus::Result<Connection> {
     let session = Connection::session().await?;
     let service = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").await?;
     let address: String = service.call("GetAddress", &()).await?;
     Builder::address(address.as_str())?.build().await
+}
+
+/// Run a lookup on the shared accessibility bus. The registry's application list
+/// doubles as a liveness check: if it fails the connection is replaced once.
+async fn with_shared_bus<T, F>(lookup: impl Fn(Connection, Vec<Node>) -> F) -> Option<T>
+where
+    F: Future<Output = Option<T>>,
+{
+    retry_once(&BUS, accessibility_bus, registry_apps, lookup).await
+}
+
+async fn retry_once<C, T, A, CF, PF, LF>(
+    cache: &Reusable<C>,
+    connect: impl Fn() -> CF,
+    probe: impl Fn(C) -> PF,
+    lookup: impl Fn(C, A) -> LF,
+) -> Option<T>
+where
+    C: Clone,
+    CF: Future<Output = zbus::Result<C>>,
+    PF: Future<Output = zbus::Result<A>>,
+    LF: Future<Output = Option<T>>,
+{
+    for _ in 0..2 {
+        let (generation, bus) = cache.get(&connect).await.ok()?;
+        match probe(bus.clone()).await {
+            Ok(apps) => return lookup(bus, apps).await,
+            Err(_) => cache.discard(generation).await,
+        }
+    }
+    None
+}
+
+async fn registry_apps(bus: Connection) -> zbus::Result<Vec<Node>> {
+    Proxy::new(&bus, "org.a11y.atspi.Registry", ROOT, ACCESSIBLE)
+        .await?
+        .call("GetChildren", &())
+        .await
 }
 
 async fn node_proxy<'a>(
@@ -77,35 +174,35 @@ async fn query_context(
     whole_field: bool,
     expected: Option<&Node>,
 ) -> Option<String> {
-    let bus = accessibility_bus().await.ok()?;
-    let node = focused_node(&bus, pid).await?;
-    if expected.is_some_and(|expected| expected != &node) {
-        return None;
-    }
-    read_text(&bus, &node, max_chars, whole_field).await
+    with_shared_bus(|bus, apps| async move {
+        let node = focused_node(&bus, pid, apps).await?;
+        if expected.is_some_and(|expected| expected != &node) {
+            return None;
+        }
+        read_text(&bus, &node, max_chars, whole_field).await
+    })
+    .await
 }
 
 pub async fn focused_field(pid: u32) -> Option<Node> {
     if pid == 0 {
         return None;
     }
-    timeout(QUERY_BUDGET, async {
-        let bus = accessibility_bus().await.ok()?;
-        let node = focused_node(&bus, pid).await?;
-        let accessible = node_proxy(&bus, &node, ACCESSIBLE).await.ok()?;
-        let role: u32 = accessible.call("GetRole", &()).await.ok()?;
-        let states: Vec<u32> = accessible.call("GetState", &()).await.ok()?;
-        (role != PASSWORD_TEXT && is_focused_editable(&states)).then_some(node)
-    })
+    timeout(
+        QUERY_BUDGET,
+        with_shared_bus(|bus, apps| async move {
+            let node = focused_node(&bus, pid, apps).await?;
+            let accessible = node_proxy(&bus, &node, ACCESSIBLE).await.ok()?;
+            let role: u32 = accessible.call("GetRole", &()).await.ok()?;
+            let states: Vec<u32> = accessible.call("GetState", &()).await.ok()?;
+            (role != PASSWORD_TEXT && is_focused_editable(&states)).then_some(node)
+        }),
+    )
     .await
     .ok()?
 }
 
-async fn focused_node(bus: &Connection, pid: u32) -> Option<Node> {
-    let registry = Proxy::new(bus, "org.a11y.atspi.Registry", ROOT, ACCESSIBLE)
-        .await
-        .ok()?;
-    let apps: Vec<Node> = registry.call("GetChildren", &()).await.ok()?;
+async fn focused_node(bus: &Connection, pid: u32, apps: Vec<Node>) -> Option<Node> {
     let dbus = DBusProxy::new(bus).await.ok()?;
     let mut target = None;
     for app in apps {
@@ -280,5 +377,73 @@ mod tests {
         assert_eq!(field_range(800, 300, 100), (250, 350));
         assert_eq!(field_range(800, 25, 100), (0, 100));
         assert_eq!(field_range(800, 780, 100), (700, 800));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn closed() -> zbus::Error {
+        zbus::Error::InputOutput(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+    }
+
+    #[tokio::test]
+    async fn lookups_reuse_one_connection() {
+        let cache = Reusable::default();
+        let connects = AtomicUsize::new(0);
+        let connect = || async { Ok::<_, zbus::Error>(connects.fetch_add(1, Ordering::SeqCst)) };
+        for _ in 0..5 {
+            let found = retry_once(
+                &cache,
+                connect,
+                |bus| async move { Ok(bus) },
+                |bus, _| async move { Some(bus) },
+            )
+            .await;
+            assert_eq!(found, Some(0));
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_broken_connection_is_replaced_once() {
+        let cache = Reusable::default();
+        let connects = AtomicUsize::new(0);
+        let connect = || async { Ok::<_, zbus::Error>(connects.fetch_add(1, Ordering::SeqCst)) };
+        // Connection 0 is broken; the lookup reconnects and succeeds on connection 1.
+        let probe = |bus: usize| async move { if bus == 0 { Err(closed()) } else { Ok(()) } };
+        let found = retry_once(&cache, connect, probe, |bus, ()| async move { Some(bus) }).await;
+        assert_eq!(found, Some(1));
+        // Later lookups keep connection 1.
+        let found = retry_once(&cache, connect, probe, |bus, ()| async move { Some(bus) }).await;
+        assert_eq!(found, Some(1));
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_bus_that_keeps_failing_gives_up_after_one_retry() {
+        let cache = Reusable::default();
+        let connects = AtomicUsize::new(0);
+        let connect = || async { Ok::<_, zbus::Error>(connects.fetch_add(1, Ordering::SeqCst)) };
+        let found = retry_once(
+            &cache,
+            connect,
+            |_| async { Err::<(), _>(closed()) },
+            |bus, ()| async move { Some(bus) },
+        )
+        .await;
+        assert_eq!(found, None);
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn discarding_a_stale_generation_keeps_the_newer_connection() {
+        let cache = Reusable::default();
+        let (old, _) = cache.get(|| async { Ok::<_, ()>("old") }).await.unwrap();
+        cache.discard(old).await;
+        let (new, value) = cache.get(|| async { Ok::<_, ()>("new") }).await.unwrap();
+        assert_ne!(old, new);
+        // A second caller reporting the old connection must not drop the new one.
+        cache.discard(old).await;
+        let (_, kept) = cache.get(|| async { Ok::<_, ()>("third") }).await.unwrap();
+        assert_eq!((value, kept), ("new", "new"));
     }
 }

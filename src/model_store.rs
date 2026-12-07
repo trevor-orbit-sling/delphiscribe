@@ -79,8 +79,8 @@ pub const QUISPERX: ModelFile = ModelFile {
 // Cleanup models are general instruct models run by the bundled llama-server.
 // Both are Apache-2.0. See evals/README.md for how they were chosen.
 pub const CLEANUP_SMALL: ModelFile = ModelFile {
-    title: "Granite 4.0 1B cleanup",
-    description: "Cleanup · Removes filler words, applies spoken corrections, and formats lists",
+    title: "Granite 4.0 1B",
+    description: "Cleanup · Default · Fast enough for every phrase",
     filename: "granite-4.0-1b-Q4_K_M.gguf",
     download: Some(Download {
         url: "https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF/resolve/638f3dd95f5183fadecdc7b57064b5f7eb6f8b87/granite-4.0-1b-Q4_K_M.gguf",
@@ -90,7 +90,7 @@ pub const CLEANUP_SMALL: ModelFile = ModelFile {
 };
 
 pub const CLEANUP_LARGE: ModelFile = ModelFile {
-    title: "Qwen3 4B Instruct cleanup",
+    title: "Qwen3 4B Instruct",
     description: "Cleanup · Larger and a little slower · Better at rewrites",
     filename: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
     download: Some(Download {
@@ -126,6 +126,12 @@ pub fn dictation_model(dir: &Path, live: bool, language: DictationLanguage) -> M
             STANDARD
         }
     }
+}
+
+pub fn is_cleanup(model: ModelFile) -> bool {
+    [CLEANUP_SMALL, CLEANUP_LARGE]
+        .iter()
+        .any(|cleanup| cleanup.filename == model.filename)
 }
 
 /// The cleanup model to start: the chosen one when installed, otherwise the

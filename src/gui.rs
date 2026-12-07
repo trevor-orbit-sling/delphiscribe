@@ -418,7 +418,8 @@ impl Preferences {
             Ok(()) => {
                 let needs_restart = !self.draft.same_shortcuts(&self.saved)
                     || self.draft.language != self.saved.language
-                    || self.draft.live_english != self.saved.live_english;
+                    || self.draft.live_english != self.saved.live_english
+                    || self.draft.cleanup_model != self.saved.cleanup_model;
                 if needs_restart {
                     self.shortcut_check.checked_at = None;
                 }
@@ -974,7 +975,7 @@ impl Preferences {
         });
         help(
             ui,
-            "Clean and Email use a local model supplied at startup with --cleanup-model.",
+            "Clean and Email use the cleanup model from Models when one is downloaded.",
         );
         ui.horizontal(|ui| {
             let label = field_label(ui, "Cleanup context");
@@ -1504,7 +1505,9 @@ impl eframe::App for Preferences {
                                     Page::General => self.general(ui),
                                     Page::Appearance => self.appearance(ui),
                                     Page::Words => self.words(ui),
-                                    Page::Models => self.models.show(ui, &self.saved),
+                                    Page::Models => {
+                                        self.models.show(ui, &self.saved, &mut self.draft)
+                                    }
                                     Page::History => {
                                         self.history.show(ui, &mut self.draft.save_history)
                                     }

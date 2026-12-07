@@ -15,6 +15,64 @@ static CORRECTION: LazyLock<Regex> = LazyLock::new(|| {
     .expect("compile spoken number correction")
 });
 
+fn is_filler(token: &str) -> bool {
+    let lower = token
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    let repeated = |head: &str, tail: char| {
+        lower
+            .strip_prefix(head)
+            .is_some_and(|rest| rest.chars().all(|c| c == tail))
+    };
+    repeated("um", 'm')
+        || repeated("uh", 'h')
+        || repeated("uhm", 'm')
+        || repeated("erm", 'm')
+        || repeated("hmm", 'm')
+}
+
+/// Drop hesitation sounds such as "um" and "uh". Words that can carry meaning,
+/// such as "like", are left for the cleanup model.
+pub fn remove_fillers(phrase: &str) -> Cow<'_, str> {
+    if !phrase.split_whitespace().any(is_filler) {
+        return Cow::Borrowed(phrase);
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut capitalize = false;
+    for token in phrase.split_whitespace() {
+        if !is_filler(token) {
+            let mut word = token.to_owned();
+            if capitalize && let Some(first) = word.chars().next() {
+                word.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+            }
+            capitalize = false;
+            kept.push(word);
+            continue;
+        }
+        let stop = token
+            .chars()
+            .last()
+            .filter(|c| matches!(c, '.' | '!' | '?'));
+        match kept.last_mut() {
+            None => capitalize = token.starts_with(char::is_uppercase),
+            Some(previous) => {
+                if let Some(stop) = stop
+                    && !previous.ends_with(['.', '!', '?'])
+                {
+                    previous.truncate(previous.trim_end_matches([',', ';']).len());
+                    previous.push(stop);
+                }
+                capitalize = previous.ends_with(['.', '!', '?']);
+            }
+        }
+    }
+    let mut text = kept.join(" ");
+    if text.ends_with([',', ';']) {
+        text.pop();
+    }
+    Cow::Owned(text)
+}
+
 pub fn correct(phrase: &str) -> Cow<'_, str> {
     let Some(captures) = CORRECTION.captures(phrase) else {
         return Cow::Borrowed(phrase);
@@ -44,6 +102,30 @@ mod tests {
             correct("Meet at 2:00 PM — sorry, I mean 3:15 PM."),
             "Meet at 3:15 PM."
         );
+    }
+
+    #[test]
+    fn removes_hesitation_sounds_only() {
+        assert_eq!(
+            remove_fillers("Um, so I think, uh, we should go."),
+            "So I think, we should go."
+        );
+        assert_eq!(
+            remove_fillers("Meet at two. Uh. Then lunch."),
+            "Meet at two. Then lunch."
+        );
+        assert_eq!(remove_fillers("I'll go, um."), "I'll go.");
+        assert_eq!(
+            remove_fillers("Hmm, let me check. Umm, okay."),
+            "Let me check. Okay."
+        );
+        for text in [
+            "I like the umbrella.",
+            "Uhura met Ummah, and er is kept.",
+            "Hum the tune, Mum.",
+        ] {
+            assert_eq!(remove_fillers(text), text);
+        }
     }
 
     #[test]

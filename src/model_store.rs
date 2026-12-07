@@ -77,21 +77,21 @@ pub const QUISPERX: ModelFile = ModelFile {
 };
 
 // Cleanup models are general instruct models run by the bundled llama-server.
-// Both are Apache-2.0 Qwen3 weights quantized to Q4_K_M by Unsloth.
+// Both are Apache-2.0. See evals/README.md for how they were chosen.
 pub const CLEANUP_SMALL: ModelFile = ModelFile {
-    title: "Qwen3 1.7B cleanup",
+    title: "Granite 4.0 1B cleanup",
     description: "Cleanup · Removes filler words, applies spoken corrections, and formats lists",
-    filename: "Qwen3-1.7B-Q4_K_M.gguf",
+    filename: "granite-4.0-1b-Q4_K_M.gguf",
     download: Some(Download {
-        url: "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead698dbd1f15126ef60b45a1e1933222/Qwen3-1.7B-Q4_K_M.gguf",
-        bytes: 1_107_409_472,
-        sha256: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+        url: "https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF/resolve/638f3dd95f5183fadecdc7b57064b5f7eb6f8b87/granite-4.0-1b-Q4_K_M.gguf",
+        bytes: 1_023_645_440,
+        sha256: "22ec0f9cc99a90185312de3c882c84e7bd6789bdd050389844380a01a831d7f1",
     }),
 };
 
 pub const CLEANUP_LARGE: ModelFile = ModelFile {
     title: "Qwen3 4B Instruct cleanup",
-    description: "Cleanup · Larger and slower · Better at rewrites",
+    description: "Cleanup · Larger and a little slower · Better at rewrites",
     filename: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
     download: Some(Download {
         url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
@@ -356,7 +356,11 @@ mod tests {
             if inspect(&dir, model)? == Status::Missing {
                 install(&dir, model, false, &AtomicBool::new(false), |_| ()).await?;
             }
-            assert!(inspect(&dir, model)? == Status::Current, "{}", model.filename);
+            assert!(
+                inspect(&dir, model)? == Status::Current,
+                "{}",
+                model.filename
+            );
         }
         Ok(())
     }
@@ -387,7 +391,7 @@ mod tests {
             );
             assert!(download.bytes > 100_000_000);
         }
-        assert!((1_000_000_000..1_300_000_000).contains(&CLEANUP_SMALL.download.unwrap().bytes));
+        assert!((900_000_000..1_200_000_000).contains(&CLEANUP_SMALL.download.unwrap().bytes));
         assert!((2_300_000_000..2_700_000_000).contains(&CLEANUP_LARGE.download.unwrap().bytes));
     }
 

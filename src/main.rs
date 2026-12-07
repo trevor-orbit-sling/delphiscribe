@@ -1,5 +1,6 @@
 mod audio;
 mod autostart;
+mod cleanup;
 mod doctor;
 mod gui;
 mod history;
@@ -23,7 +24,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -32,7 +33,7 @@ use crate::{
     profile::{BrowserContext, BrowserMessage, Profile},
     recovery::Recovery,
     service::{DictationService, NAME, PATH},
-    settings::{DictationLanguage, Settings},
+    settings::{CleanupModel, DictationLanguage, Settings},
     vocabulary::Vocabulary,
 };
 
@@ -41,7 +42,7 @@ use crate::{
 struct Cli {
     #[arg(long, global = true, env = "DELPHISCRIBE_ASR")]
     asr_model: Option<PathBuf>,
-    /// Use a local GGUF model for English cleanup in Standard mode.
+    /// Use this GGUF for English cleanup instead of the one chosen in Models.
     #[arg(long, global = true, env = "DELPHISCRIBE_CLEANUP")]
     cleanup_model: Option<PathBuf>,
     /// Override the saved dictation language.
@@ -109,13 +110,25 @@ enum Action {
         #[arg(long, conflicts_with = "raw")]
         clear_saved: bool,
     },
+    /// Clean each line of stdin with the cleanup model and print JSON lines.
+    /// Used by the evals to time the cleanup step without speech recognition.
+    #[command(hide = true)]
+    CleanupText {
+        #[arg(long, value_enum, default_value_t = Profile::Clean)]
+        profile: Profile,
+    },
     /// Chrome native messaging entry point.
     #[command(hide = true)]
     BrowserHost,
 }
 
 impl Cli {
-    fn models(&self, live: bool, language: DictationLanguage) -> Result<ModelConfig> {
+    fn models(
+        &self,
+        live: bool,
+        language: DictationLanguage,
+        cleanup_choice: CleanupModel,
+    ) -> Result<ModelConfig> {
         ensure!(
             !live || language.supports_live(),
             "Live English is unavailable for this language. Use Standard mode"
@@ -126,10 +139,15 @@ impl Cli {
             .asr_model
             .clone()
             .unwrap_or_else(|| own.join(asr_model.filename));
+        // Cleanup runs for English phrase dictation only. Live English inserts
+        // words while you speak, before a model could revise them.
         let cleanup = if live || self.no_cleanup || !language.is_english() {
             None
         } else {
-            self.cleanup_model.clone()
+            self.cleanup_model.clone().or_else(|| {
+                model_store::cleanup_model(&own, cleanup_choice)
+                    .map(|model| own.join(model.filename))
+            })
         };
         if live {
             ensure!(
@@ -174,7 +192,7 @@ async fn main() -> Result<()> {
             let settings = Settings::load()?;
             let language = cli.language.unwrap_or(settings.language);
             let live = *live || (!phrase && settings.live_english && language.supports_live());
-            let config = cli.models(live, language)?;
+            let config = cli.models(live, language, settings.cleanup_model)?;
             let recovery = save_last.then(Recovery::new).transpose()?;
             let hotkey = hotkey.clone().unwrap_or_else(|| settings.hotkey.clone());
             let engine = tokio::task::spawn_blocking(move || Engine::load(&config)).await??;
@@ -220,7 +238,11 @@ async fn main() -> Result<()> {
             json,
         } => {
             let settings = Settings::load()?;
-            let config = cli.models(false, cli.language.unwrap_or(settings.language))?;
+            let config = cli.models(
+                false,
+                cli.language.unwrap_or(settings.language),
+                settings.cleanup_model,
+            )?;
             let file = file.clone();
             let profile = *profile;
             let result = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -244,7 +266,37 @@ async fn main() -> Result<()> {
                 print!("{}", last_text(*raw).await?);
             }
         }
+        Action::CleanupText { profile } => {
+            let settings = Settings::load()?;
+            let config = cli.models(false, DictationLanguage::English, settings.cleanup_model)?;
+            let profile = *profile;
+            tokio::task::spawn_blocking(move || cleanup_lines(&config, profile)).await??;
+        }
         Action::BrowserHost => browser_host().await?,
+    }
+    Ok(())
+}
+
+fn cleanup_lines(config: &ModelConfig, profile: Profile) -> Result<()> {
+    let weights = config
+        .cleanup
+        .as_ref()
+        .context("No cleanup model. Download one in Models or pass --cleanup-model")?;
+    let normalizer = models::Normalizer::start(&config.llama, weights, config.cpu)?;
+    for line in io::stdin().lines() {
+        let raw = line?;
+        let rules = phrase_cleanup::correct(&phrase_cleanup::remove_fillers(&raw)).into_owned();
+        let began = std::time::Instant::now();
+        let result = normalizer.normalize(&rules, profile, None);
+        let cleanup_ms = began.elapsed().as_millis();
+        let (text, error) = match result {
+            Ok(text) => (text, None),
+            Err(error) => (rules.clone(), Some(format!("{error:#}"))),
+        };
+        println!(
+            "{}",
+            serde_json::json!({"raw": raw, "rules": rules, "text": text, "cleanup_ms": cleanup_ms, "fallback": error})
+        );
     }
     Ok(())
 }

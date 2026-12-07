@@ -585,7 +585,8 @@ export default class DelphiScribe extends Extension {
         const text = fitText(rawText, preceding.text);
         // A virtual key needs a mapping in the active layout. Keep accents and
         // non-Latin text on the paste path so uncommon keysyms are preserved.
-        const typeable = text.length <= 2000 && /^[\x20-\x7e]+$/.test(text);
+        // Line breaks are typed as Shift+Return so chat apps add a line instead of sending.
+        const typeable = text.length <= 2000 && /^[\x20-\x7e\n]+$/.test(text);
         const inputFocus = Main.inputMethod.currentFocus;
         if (!session.terminal && typeable && (preceding.verified || inputFocus?.is_focused())) {
             if (!await this._canInsert(session)) {
@@ -687,14 +688,24 @@ export default class DelphiScribe extends Extension {
             modifiers.MOD1_MASK | modifiers.MOD4_MASK | modifiers.MOD5_MASK | modifiers.SUPER_MASK | modifiers.META_MASK);
         if (held)
             return false;
-        const keys = [...text].map(char => Clutter.unicode_to_keysym(char.codePointAt(0)));
+        const keys = [...text].map(char =>
+            char === '\n' ? Clutter.KEY_Return : Clutter.unicode_to_keysym(char.codePointAt(0)));
         if (keys.some(key => !key))
             return false;
         const keyboard = this._virtualKeyboard();
-        for (const key of keys) {
+        const tap = key => {
             const time = GLib.get_monotonic_time();
             keyboard.notify_keyval(time, key, Clutter.KeyState.PRESSED);
             keyboard.notify_keyval(time, key, Clutter.KeyState.RELEASED);
+        };
+        for (const key of keys) {
+            if (key !== Clutter.KEY_Return) {
+                tap(key);
+                continue;
+            }
+            keyboard.notify_keyval(GLib.get_monotonic_time(), Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+            tap(key);
+            keyboard.notify_keyval(GLib.get_monotonic_time(), Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
         }
         return true;
     }

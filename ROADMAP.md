@@ -297,3 +297,51 @@ review a corrected spelling → save it to the local dictionary
 **Proof method.** Exercise destination overrides and snippet boundaries in Gmail, Slack, and a terminal, and verify the chosen spelling on a subsequent recording.
 
 **Release checks.** Compare real clips for time to first insertion, release-to-final-insertion time, and preservation of names, numbers, and meaning. Verify a failed paste, focus change, a noisy room, and a long dictation.
+
+## December 2026 round
+
+**Order.** Insertion speed, title bar, and snippets with per-app styles run first in parallel. The built-in cleanup model runs alongside them. Voice editing, names and learning, and developer mode follow once the model lands. Each item ships on its own branch and merges into `everyday-dictation`.
+
+### A. Insertion speed
+
+**User story.** When I stop talking, my words appear in the window straight away.
+
+**Behavior.** Log timestamps for key release, `Finish` returning, and text inserted in both the service and the extension. Reply to `StartWithContext` immediately and capture the focused field in the background. Reuse one accessibility bus connection. Cap the wait for a lost destination window at about 1 s, then offer the copy notice.
+
+**Done condition.** Release-to-insertion time is logged for every dictation. The median on a short phrase is no worse than the December 1 baseline plus ASR time. A focus change still never inserts into another field.
+
+**Proof method.** Unit tests for the capped wait and connection reuse. Journal timings from at least ten real dictations before and after.
+
+### B. Custom title bar
+
+**User story.** The settings window looks like a polished native app with the same branded top bar on Linux, macOS, and Windows.
+
+**Behavior.** Draw the title bar in the settings window: logo, name, and current page title, plus window buttons where each system expects them (left on macOS, right on Windows and Linux). Support dragging, double-click to maximize, edge resizing, and keyboard access. Keep the side rail for navigation.
+
+**Done condition.** On GNOME Wayland the window has no system decorations, can be moved, resized, minimized, maximized, and closed, and passes light and dark screenshots. macOS and Windows code paths compile behind `cfg`.
+
+**Proof method.** Screenshots of the running window in light and dark, at wide and compact widths. `cargo check` for each target that can be built here, and a written list of what still needs a Mac or Windows session.
+
+### C. Built-in cleanup model
+
+**User story.** I can download a local cleanup model in Settings, and it tidies filler words, self-corrections, and spoken lists without my supplying a file.
+
+**Behavior.** The Models page offers a small default model (about 1 GB) and an optional larger one (about 2.5 GB), downloaded with pinned URLs and checksums like the transcription models. The service starts the cleanup worker when a downloaded model exists. Cleanup removes filler words, resolves explicit "actually" corrections, and formats spoken lists, and falls back to the raw text on error.
+
+**Done condition.** A fresh profile can download the model and see cleanup applied to a sample WAV, with no networking needed after download. Names, numbers, and negation survive the eval set.
+
+**Proof method.** Model store tests, eval runs before and after on the existing fixtures plus new filler, correction, and list cases, with cleanup timings recorded.
+
+### D. Names from context and learning from corrections
+
+See **Everyday dictation → 4** for corrections. Additionally, bias spelling toward names already present in the captured surrounding text.
+
+**Done condition.** A name spelled one way in the field is spelled the same way in the next dictation. **Proof method.** Unit tests on the name extraction and an eval case with a planted name.
+
+### E. Developer mode
+
+**User story.** In a code editor or terminal I can say "camel case user name" and get `userName`, and file names match the project.
+
+**Behavior.** Spoken casing commands (camel, snake, kebab, pascal, constant) apply to the following words. Terminal and editor destinations keep literal text by default.
+
+**Done condition.** Each casing command produces the right output and is ignored in other destinations unless enabled. **Proof method.** Unit tests per command and a terminal dictation check.

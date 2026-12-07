@@ -1,3 +1,4 @@
+mod app_styles;
 mod audio;
 mod autostart;
 mod doctor;
@@ -13,6 +14,7 @@ mod recovery;
 mod service;
 mod settings;
 mod shortcuts;
+mod snippets;
 mod sounds;
 mod surrounding;
 mod tray;

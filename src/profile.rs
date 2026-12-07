@@ -20,47 +20,42 @@ impl Profile {
             Self::Literal => "literal",
         }
     }
+}
 
-    pub fn for_app(app: &str) -> Self {
-        match app
-            .trim_end_matches(".desktop")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "org.gnome.terminal"
-            | "gnome-terminal"
-            | "gnome-terminal-server"
-            | "org.gnome.ptyxis"
-            | "ptyxis"
-            | "org.gnome.console"
-            | "kgx"
-            | "com.mitchellh.ghostty"
-            | "ghostty"
-            | "kitty"
-            | "alacritty"
-            | "org.wezfurlong.wezterm"
-            | "wezterm"
-            | "foot"
-            | "org.kde.konsole"
-            | "konsole"
-            | "xfce4-terminal"
-            | "dev.zed.zed"
-            | "code"
-            | "codium"
-            | "benchy" => Self::Literal,
-            "org.gnome.evolution"
-            | "org.mozilla.thunderbird"
-            | "thunderbird"
-            | "eu.betterbird.betterbird" => Self::Email,
-            _ => Self::Clean,
+/// The destination category sent by the Chrome companion. `literal` marks AI
+/// assistants and `clean` any other site.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserCategory {
+    Clean,
+    Email,
+    Literal,
+    Chat,
+}
+
+impl BrowserCategory {
+    const ALL: [Self; 4] = [Self::Clean, Self::Email, Self::Literal, Self::Chat];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Email => "email",
+            Self::Literal => "literal",
+            Self::Chat => "chat",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|category| category.name() == name)
     }
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserMessage {
-    pub profile: Profile,
+    pub profile: BrowserCategory,
     pub token: String,
 }
 
@@ -102,5 +97,22 @@ impl BrowserContext {
                 | "chromium"
                 | "org.chromium.chromium"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_categories_parse_from_the_companion_message() -> anyhow::Result<()> {
+        for name in ["clean", "email", "literal", "chat"] {
+            let message: BrowserMessage =
+                serde_json::from_str(&format!(r#"{{"profile":"{name}","token":"a-1"}}"#))?;
+            assert_eq!(message.profile.name(), name);
+            assert_eq!(BrowserCategory::parse(name), Some(message.profile));
+        }
+        assert_eq!(BrowserCategory::parse("terminal"), None);
+        Ok(())
     }
 }

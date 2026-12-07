@@ -71,6 +71,11 @@ export function customPalette(hex) {
     };
 }
 
+/** How far the rim fades out, and the trace fades in, at each end of the bottom gap. */
+export function gapFeather(width) {
+    return Math.min(36, width / 4);
+}
+
 export function setInk(cr, colors, alpha, left, width) {
     if (colors.length === 1) {
         cr.setSourceRGBA(...colors[0], alpha);
@@ -302,6 +307,8 @@ export class RecordingWave {
 
     /** Three thin strands that cross each other in the bottom gap. */
     drawSilk(cr, width, baseline, palette, gradientLeft, gradientWidth) {
+        // Draw on a layer, then fade both ends so the strands blend into the rim.
+        cr.pushGroup();
         cr.setOperator(Cairo.Operator.ADD);
         const pointCount = 80;
         for (const [index, strand] of SILK_STRANDS.entries()) {
@@ -323,6 +330,12 @@ export class RecordingWave {
             cr.stroke();
         }
         cr.setOperator(Cairo.Operator.OVER);
+        cr.popGroupToSource();
+        const feather = gapFeather(width) / width;
+        const fade = new Cairo.LinearGradient(0, 0, width, 0);
+        for (const [stop, alpha] of [[0, 0], [feather, 1], [1 - feather, 1], [1, 0]])
+            fade.addColorStopRGBA(stop, 0, 0, 0, alpha);
+        cr.mask(fade);
     }
 
     /** Sparks rising inside the window from its bottom edge. Clips to the rounded corners. */

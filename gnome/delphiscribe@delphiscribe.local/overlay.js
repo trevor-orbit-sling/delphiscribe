@@ -7,7 +7,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {
     EMBERS_MAX_HEIGHT, OVERLAY_PALETTES, OVERLAY_STYLES, PILLS_HEIGHT, PILLS_WIDTH, RecordingWave,
-    WAVE_BASELINE, WAVE_HEIGHT, customPalette, halfPerimeter, roundedOutline, setInk,
+    WAVE_BASELINE, WAVE_HEIGHT, customPalette, gapFeather, halfPerimeter, roundedOutline, setInk,
 } from './wave.js';
 
 const PADDING = 12;
@@ -371,18 +371,28 @@ export class Overlay {
             canvas.setLineWidth(spread);
             canvas.strokePreserve();
         }
-        if (this._gap) {
-            const trace = this._gap;
-            canvas.newPath();
-            canvas.setFillRule(Cairo.FillRule.EVEN_ODD);
-            canvas.rectangle(0, 0, width, height);
-            canvas.rectangle((width - trace) / 2, bottom - 2, trace, 4);
-            canvas.clip();
-            outline();
-        }
+        canvas.newPath();
+        // Draw the rim on its own layer so it can fade out where the trace takes over.
+        canvas.pushGroup();
+        outline();
         setInk(canvas, this._palette.rim, 1, inset, inkWidth);
         canvas.setLineWidth(2);
         canvas.stroke();
+        if (this._gap) {
+            const trace = this._gap;
+            const left = (width - trace) / 2;
+            const feather = gapFeather(trace) / trace;
+            const fade = new Cairo.LinearGradient(left, 0, left + trace, 0);
+            for (const [stop, alpha] of [[0, 0], [feather, 1], [1 - feather, 1], [1, 0]])
+                fade.addColorStopRGBA(stop, 0, 0, 0, alpha);
+            canvas.setOperator(Cairo.Operator.DEST_OUT);
+            canvas.setSource(fade);
+            canvas.rectangle(left, bottom - 3, trace, 6);
+            canvas.fill();
+            canvas.setOperator(Cairo.Operator.OVER);
+        }
+        canvas.popGroupToSource();
+        canvas.paint();
         canvas.$dispose();
     }
 }

@@ -9,7 +9,7 @@ const UUID = 'delphiscribe@delphiscribe.local';
 async function loadFresh(directory) {
     // GJS caches modules by URL for the life of the Shell process.
     const staging = Gio.File.new_for_path(GLib.dir_make_tmp('delphiscribe-reload-XXXXXX'));
-    const files = ['extension.js', 'overlay.js', 'wave.js'];
+    const files = ['extension.js', 'overlay.js', 'wave.js', 'timing.js'];
     try {
         for (const name of files)
             directory.get_child(name).copy(staging.get_child(name), Gio.FileCopyFlags.NONE, null, null);

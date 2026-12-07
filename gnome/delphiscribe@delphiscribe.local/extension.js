@@ -14,13 +14,13 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {getInputSourceManager, INPUT_SOURCE_TYPE_XKB} from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 
 import {Overlay} from './overlay.js';
+import {afterRelease, returnDeadline, waitForTarget} from './timing.js';
 
 const SERVICE = 'org.delphiscribe.DelphiScribe';
 const PATH = '/org/delphiscribe/DelphiScribe';
 const SETTINGS_APP = 'org.delphiscribe.DelphiScribe.desktop';
 const NEXT_INTERVAL_US = 64_000;
 const PASTE_INTERVAL_US = 120_000;
-const RETURN_WAIT_US = 10_000_000;
 const MAX_CLIPBOARD_BYTES = 128 * 1024 * 1024;
 const TEXT_MIME = 'text/plain;charset=utf-8';
 const TEXT_FORMATS = new Set(['STRING', 'TEXT', 'UTF8_STRING', 'COMPOUND_TEXT']);
@@ -320,7 +320,7 @@ export default class DelphiScribe extends Extension {
             window, app, pid: Math.max(0, window.get_pid()), owner: this._owner, token: null, toggle,
             released: false, levelTimer: 0, nextPoll: 0, nextRequest: null, delivery: Promise.resolve(),
             precedingPaste: '', interrupted: false, resumeEnabled: false, closedTarget: false,
-            returnBy: 0, recoveryReason: '', focusRevision: 0,
+            returnBy: 0, recoveryReason: '', focusRevision: 0, releasedAt: 0,
             terminal: isTerminal(app, wmClass, instance),
         };
         this._session = session;
@@ -344,8 +344,16 @@ export default class DelphiScribe extends Extension {
                 await call(session.owner, 'Cancel', '(t)', [token]).catch(() => {});
                 return;
             }
-            // Focus may have moved before the daemon captured the original field.
-            session.resumeEnabled = this._sameTarget(session) && !session.interrupted;
+            // Focus may have moved before the daemon captured the original field,
+            // so resuming is only allowed if focus stayed put until the capture ended.
+            const allowResume = () => {
+                if (this._session === session)
+                    session.resumeEnabled = this._sameTarget(session) && !session.interrupted;
+            };
+            if (session.nextDisabled)
+                allowResume();
+            else
+                call(session.owner, 'FieldCaptured', '(t)', [token], 1000).then(allowResume).catch(() => {});
             if (session.released) {
                 this._finish(session);
             } else {
@@ -387,6 +395,8 @@ export default class DelphiScribe extends Extension {
         if (!session || session.released)
             return;
         session.released = true;
+        session.releasedAt = GLib.get_monotonic_time();
+        console.log('delphiscribe: key released');
         if (session.token !== null)
             this._finish(session);
     }
@@ -401,7 +411,9 @@ export default class DelphiScribe extends Extension {
                 return;
             const [text, safe] = await call(session.owner, 'Finish', '(tt)',
                 [session.token, windowId(session.window)]);
-            session.returnBy = GLib.get_monotonic_time() + RETURN_WAIT_US;
+            session.returnBy = returnDeadline(GLib.get_monotonic_time());
+            console.log(`delphiscribe: Finish returned ${text.length} chars ` +
+                `${afterRelease(session.releasedAt, GLib.get_monotonic_time())}`);
             if (!safe)
                 this._suppressPaste(session, 'The original field could not accept the dictation.');
             this._enqueue(session, text, safe);
@@ -470,6 +482,8 @@ export default class DelphiScribe extends Extension {
             .catch(() => ['']);
         if (this._session !== session || !transcript)
             return false;
+        console.log(`delphiscribe: copy notice offered ${afterRelease(session.releasedAt, GLib.get_monotonic_time())} ` +
+            `(${session.recoveryReason})`);
         this._recoveryNotice?.destroy(MessageTray.NotificationDestroyedReason.REPLACED);
         const source = MessageTray.getSystemSource();
         const notification = new MessageTray.Notification({
@@ -511,18 +525,20 @@ export default class DelphiScribe extends Extension {
         }
     }
 
-    async _waitForTarget(session) {
-        while (this._session === session && !session.recoveryReason && !session.closedTarget) {
-            if (this._sameTarget(session))
-                return true;
-            session.interrupted = true;
-            if (!session.resumeEnabled || (session.returnBy && GLib.get_monotonic_time() >= session.returnBy))
-                break;
-            if (session.released)
-                this._panelStatus.label.text = 'Waiting for the original window';
-            await delay(80);
-        }
-        return false;
+    _waitForTarget(session) {
+        return waitForTarget({
+            isLive: () => this._session === session && !session.recoveryReason && !session.closedTarget,
+            isReady: () => this._sameTarget(session),
+            canResume: () => session.resumeEnabled,
+            deadline: () => session.returnBy,
+            now: () => GLib.get_monotonic_time(),
+            sleep: delay,
+            onWaiting: () => {
+                session.interrupted = true;
+                if (session.released)
+                    this._panelStatus.label.text = 'Waiting for the original window';
+            },
+        });
     }
 
     _sameTarget(session) {
@@ -577,7 +593,7 @@ export default class DelphiScribe extends Extension {
                 return;
             }
             if ((preceding.verified || inputFocus === Main.inputMethod.currentFocus) && this._typeText(text)) {
-                this._didInsert(session, text);
+                this._didInsert(session, text, 'typed');
                 return;
             }
         }
@@ -600,7 +616,7 @@ export default class DelphiScribe extends Extension {
                     return;
                 }
                 if (this._typeText(text)) {
-                    this._didInsert(session, text);
+                    this._didInsert(session, text, 'typed');
                     return;
                 }
             }
@@ -653,7 +669,7 @@ export default class DelphiScribe extends Extension {
             keyboard.notify_keyval(GLib.get_monotonic_time(), key, Clutter.KeyState.PRESSED);
         for (const key of keys.reverse())
             keyboard.notify_keyval(GLib.get_monotonic_time(), key, Clutter.KeyState.RELEASED);
-        this._didInsert(session, text);
+        this._didInsert(session, text, 'pasted');
     }
 
     _virtualKeyboard() {
@@ -687,8 +703,9 @@ export default class DelphiScribe extends Extension {
         return Meta.SelectionSourceMemory.new(TEXT_MIME, new GLib.Bytes(new TextEncoder().encode(text)));
     }
 
-    _didInsert(session, text) {
+    _didInsert(session, text, method) {
         this._lastPasteTime = GLib.get_monotonic_time();
+        console.log(`delphiscribe: ${method} ${text.length} chars ${afterRelease(session.releasedAt, this._lastPasteTime)}`);
         session.precedingPaste = text;
         if (!session.released && this._sameTarget(session))
             this._overlay.transcript(text);

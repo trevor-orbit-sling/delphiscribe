@@ -2,6 +2,6 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$root/target"
-gnome-extensions pack --force --extra-source=overlay.js --extra-source=wave.js \
+gnome-extensions pack --force --extra-source=overlay.js --extra-source=wave.js --extra-source=timing.js \
     --extra-source=delphiscribe-symbolic.svg \
     --out-dir "$root/target" "$root/gnome/delphiscribe@delphiscribe.local"

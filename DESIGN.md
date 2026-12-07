@@ -22,7 +22,7 @@ The rail lists seven pages in the order a new user needs them. A hairline separa
 
 | Page | Holds | Why it is its own page |
 | --- | --- | --- |
-| General | Shortcuts, Dictation (language, mode, pauses), Microphone and sound, Startup | What you set once to start dictating |
+| General | Keys (dictation and edit, with clash warnings), Dictation (language, mode, pauses, insertion tip), Microphone and sound, Startup | What you set once to start dictating |
 | Writing styles | Default style (Output style, Cleanup context) and Styles by app | One question, “how is my text tidied?”, that was buried at the bottom of General. It applies only to Standard English, and says so with a way back to General when it doesn’t |
 | Words | Your words, Suggestions | A list you add to often. Super+Shift+D opens it ready for a new word |
 | Snippets | Your snippets | A second list with its own editor. On one page with Words, each form pushed the other list off screen |

@@ -46,3 +46,27 @@ Results on December 7, 2026, with Cohere Transcribe and llama.cpp b12898 on a Ra
 Timings come from 36 text phrases with a median of 10.5 words. On the CPU, Granite 4.0 1B took a median of 380 ms and a p90 of 560 ms. Qwen3 1.7B missed a mid-sentence time correction, an ordinal list, and "like" as filler, so Granite 4.0 1B became the small model. Granite 3.3 2B also passed every case but is 1.55 GB.
 
 The service rejects a model reply that adds words, changes a number or pronoun, or drops a name, number, negation, or most of the text without a spoken correction. It then keeps the rule-cleaned text. A rejected reply appears as `(fallback)` in the report.
+
+## Voice editing
+
+`evals/edit-requests.jsonl` holds spoken-style instructions and the text they edit. Pipe it through the hidden `edit-text` command to run the edit prompt with the same checks the service uses. It prints the rewrite or the reason it was rejected, with `edit_ms`:
+
+```sh
+delphiscribe edit-text < evals/edit-requests.jsonl
+delphiscribe --cleanup-model /path/to/model.gguf edit-text < evals/edit-requests.jsonl
+```
+
+Results on December 7, 2026, with llama.cpp b12898 on a Radeon RX 7600 XT (Vulkan). Loading took 1.1 s for Qwen3 4B and 0.7 s for Granite 4.0 1B; the service loads the model while the instruction is spoken.
+
+| Instruction | Qwen3 4B Instruct (preferred) | Granite 4.0 1B |
+| --- | --- | --- |
+| make this shorter | Kept the invoice number, amount and Friday. 644 ms | Kept them, dropped the greeting. 361 ms |
+| make it more polite | Polite question. 319 ms | Polite question. 169 ms |
+| turn this into a bulleted list | Four clean bullets. 262 ms | Nested bullets with the lead-in as an item. 265 ms |
+| um fix the grammar | Fixed verbs, kept "Me and Priya". 297 ms | "Priya and I were…". 174 ms |
+| translate this to French | Correct, kept 9 heures and lundi. 171 ms | Correct. 124 ms |
+| make it sound more casual | Kept the date and sign-off. 331 ms | Dropped the sign-off. 228 ms |
+| change Tuesday to Wednesday | Exact. 246 ms | Exact. 134 ms |
+| what time is it in London (a question) | Edited "our time" to "your time" instead of answering. 214 ms | Returned the question; the service rejected it and changed nothing. 72 ms |
+
+Every rewrite is shown in a preview before anything is replaced, so a weak rewrite costs a key press, not the original text.

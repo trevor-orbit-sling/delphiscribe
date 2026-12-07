@@ -36,7 +36,7 @@ The rail lists seven pages in the order a new user needs them. A hairline separa
 - Three levels of text and no more: semibold ink for titles and headings, regular ink for labels and values, 13-point secondary for descriptions and captions. Weight comes from Inter SemiBold, bundled with Inter Regular from [assets/fonts](assets/fonts/), because egui’s own strong text only changes colour.
 - A row is a label with an optional description on the left and one 224-point control on the right. In a card narrower than 400 points the control moves under the label at full width. Boolean rows are one full-row target with a switch on the trailing edge.
 - Spacing steps: 2 points between a label and its description, 8 around a hairline, 18 above a group heading, 24 at the foot of a page. Controls are 34 points tall. Cards have 16 points of padding and 10-point corners.
-- The settings column is at most 720 points wide and centred in what the rail leaves. Page margins are 28 points, 16 in a compact window. A slim scrollbar floats in the margin so every page is the same width.
+- The settings column is at most 720 points wide and centred in what the rail leaves. Page margins are 24 points, 16 in a compact window. A slim scrollbar floats in the margin so every page is the same width.
 - Use the 180-point rail with icons and labels at standard widths. Below 690 points the rail keeps only its icons, 52 points wide, with the page name as a tooltip and accessible name. The window works down to 450 by 425 points.
 
 ### Lists

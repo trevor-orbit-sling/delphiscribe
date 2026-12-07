@@ -283,7 +283,7 @@ pub(super) fn field<R>(
             )
             .inner;
     }
-    let text = RowText::new(ui, label, description, available - CONTROL_WIDTH - 20.0);
+    let text = RowText::new(ui, label, description, available - CONTROL_WIDTH - 12.0);
     let origin = ui.cursor().min;
     let row = Rect::from_min_size(origin, vec2(available, text.height().max(ROW_HEIGHT)));
     let label = text.put(ui, row.left(), row.center().y);

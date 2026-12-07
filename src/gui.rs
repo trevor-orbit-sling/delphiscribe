@@ -1681,7 +1681,7 @@ impl eframe::App for Preferences {
                     None => scroll,
                 };
                 scroll.show(ui, |ui| {
-                    let inset = if compact { 16.0 } else { 28.0 };
+                    let inset = if compact { 16.0 } else { 24.0 };
                     let available = ui.available_width();
                     let width = (available - 2.0 * inset).min(CONTENT_WIDTH);
                     let left = ui.max_rect().left() + ((available - width) / 2.0).floor();

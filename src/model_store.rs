@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::{process::Command, time::sleep};
 
-use crate::settings::DictationLanguage;
+use crate::settings::{CleanupModel, DictationLanguage};
 
 #[derive(Clone, Copy)]
 pub struct ModelFile {
@@ -76,7 +76,39 @@ pub const QUISPERX: ModelFile = ModelFile {
     download: None,
 };
 
-pub const CATALOG: [ModelFile; 5] = [LIVE, STANDARD, WATTLE, QUISPERX, TAIWAN];
+// Cleanup models are general instruct models run by the bundled llama-server.
+// Both are Apache-2.0. See evals/README.md for how they were chosen.
+pub const CLEANUP_SMALL: ModelFile = ModelFile {
+    title: "Granite 4.0 1B",
+    description: "Cleanup · Default · Fast enough for every phrase",
+    filename: "granite-4.0-1b-Q4_K_M.gguf",
+    download: Some(Download {
+        url: "https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF/resolve/638f3dd95f5183fadecdc7b57064b5f7eb6f8b87/granite-4.0-1b-Q4_K_M.gguf",
+        bytes: 1_023_645_440,
+        sha256: "22ec0f9cc99a90185312de3c882c84e7bd6789bdd050389844380a01a831d7f1",
+    }),
+};
+
+pub const CLEANUP_LARGE: ModelFile = ModelFile {
+    title: "Qwen3 4B Instruct",
+    description: "Cleanup · Larger and a little slower · Better at rewrites",
+    filename: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    download: Some(Download {
+        url: "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        bytes: 2_497_281_120,
+        sha256: "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+    }),
+};
+
+pub const CATALOG: [ModelFile; 7] = [
+    LIVE,
+    STANDARD,
+    WATTLE,
+    QUISPERX,
+    TAIWAN,
+    CLEANUP_SMALL,
+    CLEANUP_LARGE,
+];
 
 pub fn dictation_model(dir: &Path, live: bool, language: DictationLanguage) -> ModelFile {
     if live {
@@ -94,6 +126,25 @@ pub fn dictation_model(dir: &Path, live: bool, language: DictationLanguage) -> M
             STANDARD
         }
     }
+}
+
+pub fn is_cleanup(model: ModelFile) -> bool {
+    [CLEANUP_SMALL, CLEANUP_LARGE]
+        .iter()
+        .any(|cleanup| cleanup.filename == model.filename)
+}
+
+/// The cleanup model to start: the chosen one when installed, otherwise the
+/// other installed cleanup model, so one download is enough.
+pub fn cleanup_model(dir: &Path, choice: CleanupModel) -> Option<ModelFile> {
+    let order = match choice {
+        CleanupModel::Off => return None,
+        CleanupModel::Small => [CLEANUP_SMALL, CLEANUP_LARGE],
+        CleanupModel::Large => [CLEANUP_LARGE, CLEANUP_SMALL],
+    };
+    order
+        .into_iter()
+        .find(|model| dir.join(model.filename).is_file())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -293,13 +344,85 @@ fn verify_and_install(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{collections::HashSet, io::Write};
 
     const FIXTURE: Download = Download {
         url: "",
         bytes: 3,
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
     };
+
+    /// Downloads both cleanup models through the real install path.
+    /// Run with DELPHISCRIBE_DOWNLOAD_TEST_DIR=/some/dir cargo test -- --ignored.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "downloads about 3.6 GB"]
+    async fn downloads_and_verifies_pinned_cleanup_models() -> Result<()> {
+        let dir = PathBuf::from(env::var("DELPHISCRIBE_DOWNLOAD_TEST_DIR")?);
+        for model in [CLEANUP_SMALL, CLEANUP_LARGE] {
+            if inspect(&dir, model)? == Status::Missing {
+                install(&dir, model, false, &AtomicBool::new(false), |_| ()).await?;
+            }
+            assert!(
+                inspect(&dir, model)? == Status::Current,
+                "{}",
+                model.filename
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn downloadable_models_pin_a_commit_size_and_checksum() {
+        let mut filenames = HashSet::new();
+        for model in CATALOG {
+            assert!(filenames.insert(model.filename), "{}", model.filename);
+            let Some(download) = model.download else {
+                continue;
+            };
+            let (prefix, rest) = download
+                .url
+                .split_once("/resolve/")
+                .expect("Hugging Face resolve URL");
+            assert!(prefix.starts_with("https://huggingface.co/"));
+            let (commit, file) = rest.split_once('/').expect("pinned commit");
+            assert_eq!(commit.len(), 40, "{}", model.filename);
+            assert!(commit.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            assert_eq!(file, model.filename);
+            assert_eq!(download.sha256.len(), 64);
+            assert!(
+                download
+                    .sha256
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            assert!(download.bytes > 100_000_000);
+        }
+        assert!((900_000_000..1_200_000_000).contains(&CLEANUP_SMALL.download.unwrap().bytes));
+        assert!((2_300_000_000..2_700_000_000).contains(&CLEANUP_LARGE.download.unwrap().bytes));
+    }
+
+    #[test]
+    fn cleanup_uses_the_chosen_model_or_the_other_installed_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chosen = |choice| cleanup_model(dir.path(), choice).map(|model| model.filename);
+        assert_eq!(chosen(CleanupModel::Small), None);
+        fs::write(dir.path().join(CLEANUP_LARGE.filename), b"model fixture")?;
+        assert_eq!(chosen(CleanupModel::Small), Some(CLEANUP_LARGE.filename));
+        fs::write(dir.path().join(CLEANUP_SMALL.filename), b"model fixture")?;
+        assert_eq!(chosen(CleanupModel::Small), Some(CLEANUP_SMALL.filename));
+        assert_eq!(chosen(CleanupModel::Large), Some(CLEANUP_LARGE.filename));
+        assert_eq!(chosen(CleanupModel::Off), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tampered_cleanup_download_is_reported_as_a_local_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CLEANUP_SMALL.filename);
+        File::create(&path)?.set_len(CLEANUP_SMALL.download.unwrap().bytes)?;
+        assert!(inspect(dir.path(), CLEANUP_SMALL)? == Status::Local);
+        Ok(())
+    }
 
     #[test]
     fn regional_english_uses_the_matching_model_when_installed() -> Result<()> {

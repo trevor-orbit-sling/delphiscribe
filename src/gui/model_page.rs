@@ -7,14 +7,14 @@ use std::{
     },
 };
 
-use eframe::egui::{self, Align, Button, Layout, RichText, Ui};
+use eframe::egui::{self, Align, Button, ComboBox, Layout, RichText, Ui};
 
 use crate::{
-    model_store::{self, CATALOG, Progress, Status},
-    settings::Settings,
+    model_store::{self, CATALOG, CLEANUP_LARGE, CLEANUP_SMALL, Progress, Status},
+    settings::{CleanupModel, Settings},
 };
 
-use super::{divider, help, section};
+use super::{CONTROL_WIDTH, divider, field_label, help, section, select_option};
 
 type Checks = [Result<Status, String>; CATALOG.len()];
 
@@ -152,7 +152,7 @@ impl ModelPage {
         self.job = None;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, saved: &Settings) {
+    pub(super) fn show(&mut self, ui: &mut Ui, saved: &Settings, draft: &mut Settings) {
         let dir = match model_store::directory() {
             Ok(dir) => dir,
             Err(error) => {
@@ -164,6 +164,7 @@ impl ModelPage {
             self.check(dir.clone(), ui.ctx());
         }
         let selected = model_store::dictation_model(&dir, saved.live_english, saved.language);
+        let cleanup = model_store::cleanup_model(&dir, saved.cleanup_model);
         let idle = self.checking.is_none() && self.job.is_none();
         help(
             ui,
@@ -188,10 +189,14 @@ impl ModelPage {
         let mut action = None;
         for (index, model) in CATALOG.into_iter().enumerate() {
             divider(ui);
+            if model.filename == CLEANUP_SMALL.filename {
+                cleanup_choice(ui, draft);
+                divider(ui);
+            }
+            let in_use = selected.filename == model.filename
+                || cleanup.is_some_and(|file| file.filename == model.filename);
             let row_action = ui
-                .push_id(model.filename, |ui| {
-                    self.model_row(ui, index, selected.filename == model.filename)
-                })
+                .push_id(model.filename, |ui| self.model_row(ui, index, in_use))
                 .inner;
             if let Some(row_action) = row_action {
                 action = Some((index, row_action));
@@ -277,7 +282,9 @@ impl ModelPage {
             });
         });
         help(ui, model.description);
-        if selected {
+        if selected && model_store::is_cleanup(model) {
+            help(ui, "Selected for cleanup");
+        } else if selected {
             help(ui, "Selected for your saved language and mode");
         }
 
@@ -334,6 +341,47 @@ impl ModelPage {
             }
         }
         action
+    }
+}
+
+fn cleanup_choice(ui: &mut Ui, draft: &mut Settings) {
+    section(ui, "Cleanup");
+    help(
+        ui,
+        "Removes filler words, applies spoken corrections such as “two, actually three”, and formats spoken lists. Runs on this device for English phrase dictation in the Clean and Email styles.",
+    );
+    ui.horizontal(|ui| {
+        let label = field_label(ui, "Cleanup model");
+        let choice = &mut draft.cleanup_model;
+        ComboBox::from_id_salt("cleanup model")
+            .width(CONTROL_WIDTH)
+            .selected_text(cleanup_label(*choice))
+            .show_ui(ui, |ui| {
+                for option in [CleanupModel::Small, CleanupModel::Large, CleanupModel::Off] {
+                    select_option(ui, choice, option, cleanup_label(option));
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+    help(
+        ui,
+        match draft.cleanup_model {
+            CleanupModel::Off => {
+                "Only hesitation sounds and number corrections are removed, by rule."
+            }
+            _ => {
+                "If the chosen model isn’t downloaded, the other one is used. Restart dictation after a change."
+            }
+        },
+    );
+}
+
+fn cleanup_label(choice: CleanupModel) -> &'static str {
+    match choice {
+        CleanupModel::Small => CLEANUP_SMALL.title,
+        CleanupModel::Large => CLEANUP_LARGE.title,
+        CleanupModel::Off => "Off",
     }
 }
 

@@ -57,6 +57,16 @@ pub enum CleanupContext {
     WholeField,
 }
 
+/// Which downloaded cleanup model the service starts for Clean and Email.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupModel {
+    #[default]
+    Small,
+    Large,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum DictationLanguage {
@@ -126,6 +136,7 @@ pub struct Settings {
     pub device: Option<String>,
     pub profile: Option<Profile>,
     pub cleanup_context: CleanupContext,
+    pub cleanup_model: CleanupModel,
     pub live_english: bool,
     pub live_corrections: bool,
     pub auto_insert: bool,
@@ -152,6 +163,7 @@ impl Default for Settings {
             device: None,
             profile: None,
             cleanup_context: CleanupContext::Off,
+            cleanup_model: CleanupModel::Small,
             live_english: false,
             live_corrections: false,
             auto_insert: true,
@@ -330,6 +342,15 @@ mod tests {
         settings.validate()?;
         assert_eq!(settings.language, DictationLanguage::TaiwanMandarin);
         assert_eq!(settings.hotkey, "Pause");
+        Ok(())
+    }
+
+    #[test]
+    fn older_settings_default_to_the_small_cleanup_model() -> Result<()> {
+        let settings: Settings = serde_json::from_str(r#"{"hotkey":"F8"}"#)?;
+        assert_eq!(settings.cleanup_model, CleanupModel::Small);
+        let settings: Settings = serde_json::from_str(r#"{"cleanup_model":"off"}"#)?;
+        assert_eq!(settings.cleanup_model, CleanupModel::Off);
         Ok(())
     }
 

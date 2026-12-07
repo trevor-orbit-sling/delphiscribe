@@ -14,15 +14,17 @@ use crate::surrounding::{FieldSnapshot, Node};
 /// The longest text the local model can rewrite within its context window.
 pub const MAX_TARGET_CHARS: usize = 6_000;
 
-pub const NOTHING_TO_EDIT: &str =
-    "Nothing to edit. Select some text, or edit right after dictating.";
-pub const TOO_LONG: &str =
-    "That selection is too long to edit by voice. Select up to about 1,000 words.";
-pub const NO_MODEL: &str =
-    "Voice editing needs a cleanup model. Download one in Settings → Models.";
-pub const NO_FIELD: &str =
-    "This app doesn’t share the text in this field, so it can’t be edited by voice.";
-pub const NO_INSTRUCTION: &str = "No instruction was heard. Nothing was changed.";
+// Chip messages. Keep each one short enough for two lines of the chip.
+pub const NOTHING_TO_EDIT: &str = "Nothing to edit. Select text or dictate first.";
+pub const TOO_LONG: &str = "Selection too long. Select up to 1,000 words.";
+pub const NO_MODEL: &str = "Editing needs a cleanup model. See Settings → Models.";
+pub const NO_FIELD: &str = "Can’t read this field. Select the text and try again.";
+pub const NO_INSTRUCTION: &str = "No instruction heard. Nothing changed.";
+pub const BUSY: &str = "Finish the current dictation first.";
+
+/// `kind` reported with a zero token when the field shares no text, so the
+/// extension can fall back to the primary selection.
+pub const UNREADABLE: &str = "unreadable";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetKind {
@@ -33,6 +35,14 @@ pub enum TargetKind {
 }
 
 impl TargetKind {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "selection" => Some(Self::Selection),
+            "last" => Some(Self::LastDictation),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Selection => "selection",
@@ -49,12 +59,15 @@ pub struct LastInsertion {
     pub text: String,
 }
 
-/// The text to rewrite, in character offsets of one field.
+/// The text to rewrite, in character offsets of one field. `field` is `None`
+/// when the app shares no text and the extension read the target from the
+/// primary selection; the extension then checks it before replacing, and
+/// `VerifyEdit` always refuses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub kind: TargetKind,
     pub window: u64,
-    pub field: Node,
+    pub field: Option<Node>,
     pub start: i32,
     pub end: i32,
     pub text: String,
@@ -90,7 +103,7 @@ pub fn choose_target(
         return Ok(Target {
             kind: TargetKind::Selection,
             window,
-            field: field.node.clone(),
+            field: Some(field.node.clone()),
             start: start.min(end),
             end: start.max(end),
             text: field.selected.clone(),
@@ -113,7 +126,7 @@ pub fn choose_target(
     Ok(Target {
         kind: TargetKind::LastDictation,
         window,
-        field: field.node.clone(),
+        field: Some(field.node.clone()),
         start: field.caret - length,
         end: field.caret,
         text: text.to_owned(),
@@ -124,7 +137,7 @@ pub fn choose_target(
 /// still hold the target unchanged. A selection must be the same range and
 /// text. The last dictation must still end at the caret with nothing selected.
 pub fn target_unchanged(target: &Target, window: u64, now: &FieldSnapshot) -> bool {
-    if window != target.window || now.node != target.field {
+    if window != target.window || target.field.as_ref() != Some(&now.node) {
         return false;
     }
     match target.kind {
@@ -139,7 +152,26 @@ pub fn target_unchanged(target: &Target, window: u64, now: &FieldSnapshot) -> bo
 
 /// Right before typing or pasting the new text: exactly the target is selected.
 pub fn ready_to_replace(target: &Target, window: u64, now: &FieldSnapshot) -> bool {
-    window == target.window && now.node == target.field && selected(target, now)
+    window == target.window && target.field.as_ref() == Some(&now.node) && selected(target, now)
+}
+
+/// A target the extension read from the primary selection. Offsets are
+/// unknown, so only the extension's own checks can replace it.
+pub fn shared_target(window: u64, kind: TargetKind, text: &str) -> Result<Target, &'static str> {
+    if text.chars().count() > MAX_TARGET_CHARS {
+        return Err(TOO_LONG);
+    }
+    if text.trim().is_empty() || window == 0 {
+        return Err(NOTHING_TO_EDIT);
+    }
+    Ok(Target {
+        kind,
+        window,
+        field: None,
+        start: 0,
+        end: 0,
+        text: text.to_owned(),
+    })
 }
 
 fn selected(target: &Target, now: &FieldSnapshot) -> bool {
@@ -421,6 +453,44 @@ mod tests {
             &selection(40, 27, "eet at three.")
         ));
         assert!(!ready_to_replace(&target, 4, &field(40, "Meet at three.")));
+    }
+
+    #[test]
+    fn a_primary_selection_target_is_never_verified_by_the_service() {
+        let target = shared_target(4, TargetKind::Selection, "old words").unwrap();
+        assert_eq!(target.field, None);
+        assert_eq!(target.words(), 2);
+        assert!(!target_unchanged(&target, 4, &selection(0, 9, "old words")));
+        assert!(!ready_to_replace(&target, 4, &selection(0, 9, "old words")));
+        assert_eq!(
+            shared_target(4, TargetKind::Selection, " \n"),
+            Err(NOTHING_TO_EDIT)
+        );
+        assert_eq!(
+            shared_target(0, TargetKind::LastDictation, "x"),
+            Err(NOTHING_TO_EDIT)
+        );
+        let long = "a".repeat(MAX_TARGET_CHARS + 1);
+        assert_eq!(
+            shared_target(4, TargetKind::Selection, &long),
+            Err(TOO_LONG)
+        );
+        assert_eq!(TargetKind::parse("last"), Some(TargetKind::LastDictation));
+        assert_eq!(TargetKind::parse("other"), None);
+    }
+
+    #[test]
+    fn chip_messages_fit_two_lines() {
+        for message in [
+            NOTHING_TO_EDIT,
+            TOO_LONG,
+            NO_MODEL,
+            NO_FIELD,
+            NO_INSTRUCTION,
+            BUSY,
+        ] {
+            assert!(message.chars().count() <= 60, "{message}");
+        }
     }
 
     #[test]

@@ -507,6 +507,37 @@ impl DictationService {
         })
     }
 
+    fn begin_edit(
+        &self,
+        app: &str,
+        window: u64,
+        pid: u32,
+        sender: &str,
+        target: Target,
+    ) -> (u64, String, u32, String) {
+        let kind = target.kind.name().to_owned();
+        let words = u32::try_from(target.words()).unwrap_or(u32::MAX);
+        match self.start_recording(app, window, pid, sender, Some(target)) {
+            Ok((token, _)) => {
+                // Load the model while the instruction is spoken.
+                let editor = Arc::clone(&self.editor);
+                let shared = self.engine.lock().unwrap().normalizer();
+                tokio::spawn(async move {
+                    if let Err(error) = editor.get(shared).await {
+                        eprintln!("Couldn’t start the edit model ({error:#}).");
+                    }
+                });
+                (token, kind, words, String::new())
+            }
+            Err(error) => (
+                0,
+                String::new(),
+                0,
+                format!("Couldn’t start recording. {error}"),
+            ),
+        }
+    }
+
     fn owned_session(&self, token: u64, sender: &str) -> Option<Arc<Session>> {
         let session = self.state.lock().unwrap().latest_session.clone()?;
         (session.token == token
@@ -576,7 +607,8 @@ impl DictationService {
     /// the selection, or the text the extension last inserted in this window
     /// (`last_window`, `last_text`) when it still ends at the caret. Returns the
     /// token, `selection` or `last`, the word count, and an empty problem; or a
-    /// zero token with the problem to show.
+    /// zero token with the problem to show. The kind is `unreadable` when the
+    /// app shares no field text, so the extension can try `StartEditText`.
     async fn start_edit(
         &self,
         app: &str,
@@ -593,7 +625,7 @@ impl DictationService {
         let last = {
             let state = self.state.lock().unwrap();
             if !matches!(state.operation, Operation::Idle) {
-                return problem("Finish the current dictation first.");
+                return problem(edit::BUSY);
             }
             state
                 .last_field
@@ -613,7 +645,7 @@ impl DictationService {
         )
         .await
         else {
-            return problem(edit::NO_FIELD);
+            return (0, edit::UNREADABLE.to_owned(), 0, edit::NO_FIELD.to_owned());
         };
         let target = match edit::choose_target(window, &field, last.as_ref()) {
             Ok(target) => target,
@@ -624,21 +656,33 @@ impl DictationService {
             target.kind.name(),
             started.elapsed().as_millis()
         );
-        let kind = target.kind.name().to_owned();
-        let words = u32::try_from(target.words()).unwrap_or(u32::MAX);
-        match self.start_recording(app, window, pid, sender_name(&header), Some(target)) {
-            Ok((token, _)) => {
-                // Load the model while the instruction is spoken.
-                let editor = Arc::clone(&self.editor);
-                let shared = self.engine.lock().unwrap().normalizer();
-                tokio::spawn(async move {
-                    if let Err(error) = editor.get(shared).await {
-                        eprintln!("Couldn’t start the edit model ({error:#}).");
-                    }
-                });
-                (token, kind, words, String::new())
-            }
-            Err(error) => problem(&format!("Couldn’t start recording. {error}")),
+        self.begin_edit(app, window, pid, sender_name(&header), target)
+    }
+
+    /// Start an edit for text the extension read from the primary selection,
+    /// for apps that share no field text. `kind` is `selection` or `last`.
+    fn start_edit_text(
+        &self,
+        app: &str,
+        window: u64,
+        pid: u32,
+        kind: &str,
+        text: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> (u64, String, u32, String) {
+        let problem = |message: &str| (0, String::new(), 0, message.to_owned());
+        if self.editor.weights().is_none() {
+            return problem(edit::NO_MODEL);
+        }
+        if !matches!(self.state.lock().unwrap().operation, Operation::Idle) {
+            return problem(edit::BUSY);
+        }
+        let Some(kind) = edit::TargetKind::parse(kind) else {
+            return problem(edit::NOTHING_TO_EDIT);
+        };
+        match edit::shared_target(window, kind, text) {
+            Ok(target) => self.begin_edit(app, window, pid, sender_name(&header), target),
+            Err(message) => problem(message),
         }
     }
 
@@ -786,7 +830,9 @@ impl DictationService {
             // field, so the edit key can refine it again.
             let mut state = self.state.lock().unwrap();
             state.completed.clone_from(&rewritten);
-            state.last_field = Some((target.window, target.field));
+            if let Some(field) = target.field {
+                state.last_field = Some((target.window, field));
+            }
         }
         let entry = history::Entry::new(original.trim().to_owned(), rewritten);
         let saved = tokio::task::spawn_blocking(|| History::new()?.save_if_enabled(entry))

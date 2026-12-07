@@ -5,35 +5,43 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import {OVERLAY_PALETTES, RecordingWave, WAVE_BASELINE, WAVE_HEIGHT, setInk} from './wave.js';
+import {
+    EMBERS_MAX_HEIGHT, OVERLAY_PALETTES, OVERLAY_STYLES, PILLS_HEIGHT, PILLS_WIDTH, RecordingWave,
+    WAVE_BASELINE, WAVE_HEIGHT, customPalette, halfPerimeter, roundedOutline, setInk,
+} from './wave.js';
 
 const PADDING = 12;
 const RIM_INSET = 1.5;
 const INSET = PADDING + RIM_INSET;
-const HALO_SPREAD = 24;
-const HALO_EDGE_INSET = 7;
-const HALO_STROKES = [[48, 0.08], [36, 0.12], [26, 0.19], [16, 0.25], [8, 0.34]];
+// Pulse strips straddle the rim so its light can spill both ways.
+const PULSE_BAND = 16;
 const DEFAULT_PALETTE = OVERLAY_PALETTES.get('ice');
+const GAP_STYLES = new Set(['wave', 'silk']);
 
-function roundedOutline(canvas, left, top, right, bottom, cornerRadius) {
-    const radius = Math.min(cornerRadius, (right - left) / 2, (bottom - top) / 2);
-    canvas.newSubPath();
-    canvas.arc(right - radius, top + radius, radius, -Math.PI / 2, 0);
-    canvas.arc(right - radius, bottom - radius, radius, 0, Math.PI / 2);
-    canvas.arc(left + radius, bottom - radius, radius, Math.PI / 2, Math.PI);
-    canvas.arc(left + radius, top + radius, radius, Math.PI, 3 * Math.PI / 2);
-    canvas.closePath();
+function readStyle(preferences) {
+    const style = preferences?.overlay_style;
+    if (OVERLAY_STYLES.includes(style))
+        return style;
+    // Older settings had a single glow toggle; embers replaced it.
+    return style === undefined && preferences?.overlay_particles === true ? 'embers' : 'wave';
+}
+
+function readPalette(preferences) {
+    if (preferences?.overlay_color === 'custom')
+        return customPalette(preferences.overlay_custom_color) ?? DEFAULT_PALETTE;
+    return OVERLAY_PALETTES.get(preferences?.overlay_color) ?? DEFAULT_PALETTE;
 }
 
 export class Overlay {
     constructor() {
-        this._halo = ['top', 'right', 'bottom', 'left'].map(edge => {
-            const actor = this._actor(`delphiscribe-halo-${edge}`);
+        this._pulse = ['top', 'right', 'bottom', 'left'].map(edge => {
+            const actor = this._actor(`delphiscribe-pulse-${edge}`);
             const strip = {actor, x: 0, y: 0};
-            actor.connect('repaint', () => this._paintHalo(strip));
+            actor.connect('repaint', () => this._paintPulse(strip));
             return strip;
         });
-        this._haloEnabled = false;
+        this._style = 'wave';
+        this._gap = 0;
         this._frame = this._actor('delphiscribe-rim');
         this._trace = this._actor('delphiscribe-wave');
         this._caption = new St.Label({
@@ -57,22 +65,15 @@ export class Overlay {
             const moving = this._wave.tick(GLib.get_monotonic_time() / 1e6);
             if (this._trace.visible)
                 this._trace.queue_repaint();
-            for (const {actor} of this._halo) {
+            for (const {actor} of this._pulse) {
                 if (actor.visible)
-                    actor.opacity = this._wave.haloOpacity;
+                    actor.queue_repaint();
             }
             if (!moving)
                 this._timeline.stop();
         });
         this._frame.connect('repaint', () => this._paintFrame());
-        this._trace.connect('repaint', () => {
-            const [width] = this._trace.get_surface_size();
-            const canvas = this._trace.get_context();
-            const frameWidth = this._frame.width;
-            this._wave.draw(canvas, width, WAVE_BASELINE, this._palette,
-                INSET - (frameWidth - width) / 2, frameWidth - 2 * INSET);
-            canvas.$dispose();
-        });
+        this._trace.connect('repaint', () => this._paintTrace());
         this._signals = [
             [this._settings, this._settings.connect('changed::enable-animations', () => this._layout())],
             [Main.layoutManager, Main.layoutManager.connect('monitors-changed', () => this._layout())],
@@ -120,16 +121,13 @@ export class Overlay {
                 if (!error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
                     return;
             }
-            const palette = OVERLAY_PALETTES.get(preferences?.overlay_color) ?? DEFAULT_PALETTE;
-            if (this._palette !== palette) {
-                this._palette = palette;
-                this._frame.queue_repaint();
-                for (const {actor} of this._halo)
-                    actor.queue_repaint();
-            }
-            const haloEnabled = preferences?.overlay_particles === true;
-            if (this._haloEnabled !== haloEnabled) {
-                this._haloEnabled = haloEnabled;
+            this._palette = readPalette(preferences);
+            this._frame.queue_repaint();
+            const style = readStyle(preferences);
+            if (this._style !== style) {
+                this._style = style;
+                this._wave.reset();
+                this._wave.style = style;
                 this._layout();
             }
             this._feedback = preferences?.live_feedback !== false;
@@ -140,7 +138,7 @@ export class Overlay {
     }
 
     levels(levels) {
-        if ((!this._trace.visible && !this._halo[0].actor.visible) || levels.length !== 6)
+        if ((!this._trace.visible && !this._pulse[0].actor.visible) || levels.length !== 6)
             return;
         const volume = Math.max(...levels);
         this._frame.opacity = Math.round(192 + 63 * volume);
@@ -166,7 +164,7 @@ export class Overlay {
         this._appearanceLoad = null;
         for (const [object, signal] of this._signals)
             object.disconnect(signal);
-        for (const {actor} of this._halo)
+        for (const {actor} of this._pulse)
             actor.destroy();
         this._trace.destroy();
         this._caption.destroy();
@@ -177,13 +175,22 @@ export class Overlay {
         this._timeline.stop();
         this._wave.reset();
         this._hideTrace();
-        for (const {actor} of this._halo)
-            actor.hide();
+        this._hidePulse();
     }
 
     _hideTrace() {
-        if (this._trace.visible) {
-            this._trace.hide();
+        this._trace.hide();
+        this._setGap(0);
+    }
+
+    _hidePulse() {
+        for (const {actor} of this._pulse)
+            actor.hide();
+    }
+
+    _setGap(width) {
+        if (this._gap !== width) {
+            this._gap = width;
             this._frame.queue_repaint();
         }
     }
@@ -217,71 +224,76 @@ export class Overlay {
             this._stopMotion();
             return;
         }
-        this._layoutHalo(rect, monitor);
-        const width = Math.min(320, rect.width - 42);
-        if (width < 48) {
-            if (this._haloEnabled)
-                this._hideTrace();
-            else
+        if (this._style === 'pulse') {
+            this._hideTrace();
+            if (!this._layoutPulse(rect))
                 this._stopMotion();
             return;
         }
-        const changed = !this._trace.visible || this._trace.width !== width;
-        this._trace.set_position(rect.x + (rect.width - width) / 2,
-            rect.y + rect.height - RIM_INSET - WAVE_BASELINE);
-        this._trace.set_size(width, WAVE_HEIGHT);
-        this._trace.opacity = this._frame.opacity;
-        this._trace.show();
-        if (changed)
-            this._frame.queue_repaint();
-    }
-
-    _layoutHalo(rect, monitor) {
-        if (!this._haloEnabled) {
-            for (const {actor} of this._halo)
-                actor.hide();
+        this._hidePulse();
+        const placement = this._tracePlacement(rect);
+        if (!placement) {
+            this._stopMotion();
             return;
         }
+        const [x, y, width, height] = placement;
+        const resized = this._trace.width !== width || this._trace.height !== height;
+        this._trace.set_position(rect.x + x, rect.y + y);
+        this._trace.set_size(width, height);
+        this._trace.opacity = this._frame.opacity;
+        this._trace.show();
+        if (resized)
+            this._trace.queue_repaint();
+        this._setGap(GAP_STYLES.has(this._style) ? width : 0);
+    }
 
-        const {width, height} = rect;
-        const spread = HALO_SPREAD;
-        const edgeInset = Math.min(HALO_EDGE_INSET, Math.floor(Math.min(width, height) / 4));
-        // Keep the band outside the editor except where the monitor clips that edge.
-        const top = monitor && rect.y <= monitor.y + 2 ? edgeInset : 0;
-        const right = monitor && rect.x + width >= monitor.x + monitor.width - 2 ? edgeInset : 0;
-        const bottom = monitor && rect.y + height >= monitor.y + monitor.height - 2 ? edgeInset : 0;
-        const left = monitor && rect.x <= monitor.x + 2 ? edgeInset : 0;
-        const nextOutline = [
-            left ? left - spread : RIM_INSET,
-            top ? top - spread : RIM_INSET,
-            width + (right ? spread - right : -RIM_INSET),
-            height + (bottom ? spread - bottom : -RIM_INSET),
-            this._radius,
-        ];
-        const repaint = nextOutline.some((value, index) => value !== this._haloOutline?.[index]);
-        this._haloOutline = nextOutline;
-        this._haloWidth = width;
-
-        // Four strips keep the transparent center out of the Cairo surfaces.
-        const middleHeight = height - top - bottom;
-        const layouts = [
-            [-spread, -spread, width + 2 * spread, spread + top],
-            [width - right, top, spread + right, middleHeight],
-            [-spread, height - bottom, width + 2 * spread, spread + bottom],
-            [-spread, top, spread + left, middleHeight],
-        ];
-        for (const [index, strip] of this._halo.entries()) {
-            const [x, y, stripWidth, stripHeight] = layouts[index];
-            const {actor} = strip;
-            const moved = strip.x !== x || strip.y !== y;
-            Object.assign(strip, {x, y});
-            actor.set_position(rect.x + x, rect.y + y);
-            actor.set_size(stripWidth, stripHeight);
-            actor.opacity = this._wave.haloOpacity;
-            actor.show();
-            if (repaint || moved)
-                actor.queue_repaint();
+    /** Where the trace actor sits for the current style, relative to the window. */
+    _tracePlacement(rect) {
+        const inset = Math.ceil(RIM_INSET);
+        switch (this._style) {
+        case 'embers': {
+            const height = Math.min(EMBERS_MAX_HEIGHT, Math.floor(rect.height * 0.45));
+            if (rect.width < 48 || height < 24)
+                return null;
+            return [inset, rect.height - inset - height, rect.width - 2 * inset, height];
         }
+        case 'pills':
+            if (rect.width < PILLS_WIDTH + 24 || rect.height < 90)
+                return null;
+            return [(rect.width - PILLS_WIDTH) / 2, rect.height - 22 - PILLS_HEIGHT / 2,
+                PILLS_WIDTH, PILLS_HEIGHT];
+        default: {
+            const width = Math.min(320, rect.width - 42);
+            if (width < 48)
+                return null;
+            return [(rect.width - width) / 2, rect.height - RIM_INSET - WAVE_BASELINE, width, WAVE_HEIGHT];
+        }
+        }
+    }
+
+    _layoutPulse(rect) {
+        const {width, height} = rect;
+        const band = PULSE_BAND;
+        if (width < 4 * band || height < 4 * band)
+            return false;
+        this._pulseOutline = [RIM_INSET, RIM_INSET, width - RIM_INSET, height - RIM_INSET, this._radius];
+        this._wave.pulseLength = halfPerimeter(this._pulseOutline);
+        // Four strips keep the transparent centre out of the Cairo surfaces.
+        const layouts = [
+            [-band, -band, width + 2 * band, 2 * band],
+            [width - band, band, 2 * band, height - 2 * band],
+            [-band, height - band, width + 2 * band, 2 * band],
+            [-band, band, 2 * band, height - 2 * band],
+        ];
+        for (const [index, strip] of this._pulse.entries()) {
+            const [x, y, stripWidth, stripHeight] = layouts[index];
+            Object.assign(strip, {x, y});
+            strip.actor.set_position(rect.x + x, rect.y + y);
+            strip.actor.set_size(stripWidth, stripHeight);
+            strip.actor.show();
+            strip.actor.queue_repaint();
+        }
+        return true;
     }
 
     transcript(text) {
@@ -312,15 +324,34 @@ export class Overlay {
         this._caption.show();
     }
 
-    _paintHalo({actor, x, y}) {
+    _paintTrace() {
+        const [width, height] = this._trace.get_surface_size();
+        const canvas = this._trace.get_context();
+        const frameWidth = this._frame.width;
+        const gradientLeft = INSET - (frameWidth - width) / 2;
+        const gradientWidth = frameWidth - 2 * INSET;
+        switch (this._style) {
+        case 'silk':
+            this._wave.drawSilk(canvas, width, WAVE_BASELINE, this._palette, gradientLeft, gradientWidth);
+            break;
+        case 'embers':
+            this._wave.drawEmbers(canvas, width, height, this._palette, this._radius);
+            break;
+        case 'pills':
+            this._wave.drawPills(canvas, width, height, this._palette);
+            break;
+        default:
+            this._wave.draw(canvas, width, WAVE_BASELINE, this._palette, gradientLeft, gradientWidth);
+        }
+        canvas.$dispose();
+    }
+
+    _paintPulse({actor, x, y}) {
+        if (!this._pulseOutline)
+            return;
         const canvas = actor.get_context();
         canvas.translate(-x, -y);
-        roundedOutline(canvas, ...this._haloOutline);
-        for (const [spread, alpha] of HALO_STROKES) {
-            setInk(canvas, this._palette.rimGlow, alpha, RIM_INSET, this._haloWidth - 2 * RIM_INSET);
-            canvas.setLineWidth(spread);
-            canvas.strokePreserve();
-        }
+        this._wave.drawPulse(canvas, this._pulseOutline, this._palette);
         canvas.$dispose();
     }
 
@@ -340,8 +371,8 @@ export class Overlay {
             canvas.setLineWidth(spread);
             canvas.strokePreserve();
         }
-        if (this._trace.visible) {
-            const trace = this._trace.width;
+        if (this._gap) {
+            const trace = this._gap;
             canvas.newPath();
             canvas.setFillRule(Cairo.FillRule.EVEN_ODD);
             canvas.rectangle(0, 0, width, height);

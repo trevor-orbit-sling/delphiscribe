@@ -116,6 +116,18 @@ impl Engine {
         vocabulary: &Vocabulary,
         editor_context: Option<&str>,
     ) -> Result<Transcript> {
+        self.run_unless(samples, profile, vocabulary, editor_context, |_| false)
+    }
+
+    /// Like `run`, but skips cleanup when `keep_raw` accepts the transcript.
+    pub fn run_unless(
+        &mut self,
+        samples: &[f32],
+        profile: Profile,
+        vocabulary: &Vocabulary,
+        editor_context: Option<&str>,
+        keep_raw: impl Fn(&str) -> bool,
+    ) -> Result<Transcript> {
         let samples = trim_silence(samples);
         if samples.len() < 1_600 {
             return Ok(Transcript::default());
@@ -138,7 +150,7 @@ impl Engine {
             asr_ms,
             ..Transcript::default()
         };
-        if (profile != Profile::Literal && !result.raw.is_empty())
+        if (profile != Profile::Literal && !result.raw.is_empty() && !keep_raw(&result.raw))
             && let Some(normalizer) = &self.normalizer
         {
             let began = Instant::now();

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{profile::Profile, sounds::ChimeSet};
+use crate::{app_styles::AppStyles, profile::Profile, snippets::Snippet, sounds::ChimeSet};
 
 pub const MAX_CUSTOM_WORDS: usize = 128;
 pub const MAX_CUSTOM_WORD_LENGTH: usize = 100;
@@ -140,6 +140,8 @@ pub struct Settings {
     pub live_feedback: bool,
     pub suggest_words: bool,
     pub custom_words: Vec<CustomWord>,
+    pub app_styles: AppStyles,
+    pub snippets: Vec<Snippet>,
 }
 
 impl Default for Settings {
@@ -166,6 +168,8 @@ impl Default for Settings {
             live_feedback: true,
             suggest_words: false,
             custom_words: Vec::new(),
+            app_styles: AppStyles::default(),
+            snippets: Vec::new(),
         }
     }
 }
@@ -267,7 +271,7 @@ impl Settings {
             alternatives.is_disjoint(&spellings),
             "A heard-as spelling must differ from all preferred spellings."
         );
-        Ok(())
+        crate::snippets::validate(&self.snippets)
     }
 
     fn load_from(path: &Path) -> Result<Self> {
@@ -407,6 +411,66 @@ mod tests {
         });
         assert!(settings.save_to(&path).is_err());
         assert_eq!(Settings::load_from(&path)?.custom_words.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn snippets_and_app_styles_round_trip_exactly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("settings.json");
+        let mut settings = Settings {
+            app_styles: AppStyles {
+                terminal: Some(Profile::Clean),
+                chat: Some(Profile::Literal),
+                ..AppStyles::default()
+            },
+            snippets: vec![
+                Snippet {
+                    cue: "sign off".into(),
+                    expansion: "Kind regards,\n\tTrevor \u{1F44B}\n".into(),
+                    enabled: true,
+                },
+                Snippet {
+                    cue: "my phone".into(),
+                    expansion: "0400 000 000".into(),
+                    enabled: false,
+                },
+            ],
+            ..Settings::default()
+        };
+        settings.save_to(&path)?;
+        assert_eq!(Settings::load_from(&path)?, settings);
+
+        settings.snippets.push(Snippet {
+            cue: "Sign off.".into(),
+            expansion: "Duplicate".into(),
+            enabled: true,
+        });
+        assert!(settings.save_to(&path).is_err());
+        assert_eq!(Settings::load_from(&path)?.snippets.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn older_settings_files_load_without_snippets_or_app_styles() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"hotkey":"F8","profile":"email","custom_words":[{"word":"Benchy"}]}"#,
+        )?;
+        let settings = Settings::load_from(&path)?;
+        assert_eq!(settings.profile, Some(Profile::Email));
+        assert_eq!(settings.app_styles, AppStyles::default());
+        assert!(settings.snippets.is_empty());
+
+        fs::write(
+            &path,
+            r#"{"app_styles":{"terminal":"clean"},"snippets":[{"cue":"thanks","expansion":"Thanks!"}]}"#,
+        )?;
+        let settings = Settings::load_from(&path)?;
+        assert_eq!(settings.app_styles.terminal, Some(Profile::Clean));
+        assert!(settings.snippets[0].enabled);
         Ok(())
     }
 }

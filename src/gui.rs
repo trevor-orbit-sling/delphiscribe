@@ -34,9 +34,11 @@ use crate::{
 mod history_page;
 mod model_page;
 mod shortcut;
+mod snippet_section;
 use history_page::HistoryPage;
 use model_page::ModelPage;
 use shortcut::{Capture, Target as ShortcutTarget};
+use snippet_section::{SnippetEditor, app_style_rows};
 
 const APP_ID: &str = "org.delphiscribe.DelphiScribe";
 const APP_ICON: &[u8] = include_bytes!("../assets/brand/delphiscribe.png");
@@ -106,7 +108,7 @@ impl Page {
         match self {
             Self::General => "General settings",
             Self::Appearance => "Appearance",
-            Self::Words => "Learned words",
+            Self::Words => "Words & snippets",
             Self::Models => "Models",
             Self::History => "History",
         }
@@ -313,6 +315,7 @@ struct Preferences {
     sounds: Sounds,
     indicator_swatches: [TextureHandle; INDICATOR_STYLES.len()],
     word_form: WordForm,
+    snippet_form: SnippetEditor,
     focus_word: bool,
     suggestions: Vec<String>,
     accepted: Vec<String>,
@@ -364,6 +367,7 @@ impl Preferences {
             sounds: Sounds::default(),
             indicator_swatches: INDICATOR_STYLES.map(|style| style.swatch(ctx)),
             word_form: WordForm::default(),
+            snippet_form: SnippetEditor::default(),
             focus_word: page == Page::Words,
             suggestions: learned::suggestions(),
             accepted: Vec::new(),
@@ -401,6 +405,12 @@ impl Preferences {
 
     fn save(&mut self) {
         if self.page == Page::Words && self.word_form.has_text() && !self.add_word() {
+            return;
+        }
+        if self.page == Page::Words
+            && self.snippet_form.has_text()
+            && !self.snippet_form.commit(&mut self.draft)
+        {
             return;
         }
         if self.draft == self.saved {
@@ -685,7 +695,8 @@ impl Preferences {
                     Stroke::new(1.0, palette.separator),
                 );
                 let pending = self.draft != self.saved
-                    || (self.page == Page::Words && self.word_form.has_text());
+                    || (self.page == Page::Words
+                        && (self.word_form.has_text() || self.snippet_form.has_text()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = RichText::new("Save changes").strong();
                     let button = if pending {
@@ -1012,6 +1023,8 @@ impl Preferences {
                 "On GNOME, the top-bar menu shows whether the last field shared text context.",
             );
         }
+        divider(ui);
+        app_style_rows(ui, &mut self.draft.app_styles, self.draft.profile);
     }
 
     fn sound_controls(&mut self, ui: &mut Ui) {
@@ -1282,6 +1295,8 @@ impl Preferences {
 
         divider(ui);
         self.word_rows(ui);
+        divider(ui);
+        self.snippet_form.show(ui, &mut self.draft);
         divider(ui);
         section(ui, "Suggestions");
         setting_toggle(

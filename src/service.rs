@@ -12,14 +12,16 @@ use tokio::{
 use zbus::{fdo, interface, message::Header};
 
 use crate::{
+    app_styles::Destination,
     audio::Recording,
     history::{self, History},
     learned, live,
     models::{Engine, Transcript},
     phrase_cleanup,
-    profile::{BrowserContext, BrowserMessage, Profile},
+    profile::{BrowserCategory, BrowserContext, BrowserMessage, Profile},
     recovery::Recovery,
     settings::{CleanupContext, Settings},
+    snippets::{self, Snippet},
     sounds::{ChimeSet, Cue, Sounds},
     surrounding,
     vocabulary::Vocabulary,
@@ -214,9 +216,11 @@ impl DictationService {
         let profile = if self.live {
             Profile::Literal
         } else {
-            settings.profile.unwrap_or_else(|| {
-                context.map_or_else(|| Profile::for_app(app), |value| value.profile)
-            })
+            let destination = context.map_or_else(
+                || Destination::for_app(app),
+                |value| Destination::for_browser(value.profile),
+            );
+            settings.app_styles.resolve(settings.profile, destination)
         };
         let browser_token = context.map(|value| value.token.clone());
         let device = self
@@ -262,12 +266,14 @@ impl DictationService {
         let work_session = Arc::clone(&session);
         let recovery = self.recovery.as_ref().map(Recovery::start_session);
         let worker = if continuous {
+            let snippets = settings.snippets;
             tokio::task::spawn_blocking(move || {
                 process_live(
                     engine,
                     work_session,
                     receiver,
                     &vocabulary,
+                    &snippets,
                     recovery.as_ref(),
                 );
             })
@@ -667,11 +673,8 @@ impl DictationService {
     }
 
     fn browser_context(&self, category: &str, token: &str) -> fdo::Result<()> {
-        let profile = match category {
-            "email" => Profile::Email,
-            "clean" => Profile::Clean,
-            "literal" => Profile::Literal,
-            _ => return Err(fdo::Error::InvalidArgs("Unknown browser category".into())),
+        let Some(profile) = BrowserCategory::parse(category) else {
+            return Err(fdo::Error::InvalidArgs("Unknown browser category".into()));
         };
         let context = BrowserContext::new(BrowserMessage {
             profile,
@@ -697,6 +700,7 @@ fn process_live(
     session: Arc<Session>,
     mut frames: mpsc::UnboundedReceiver<Vec<f32>>,
     vocabulary: &Vocabulary,
+    snippets: &[Snippet],
     recovery: Option<&Recovery>,
 ) {
     let mut engine = engine.lock().unwrap();
@@ -720,6 +724,7 @@ fn process_live(
                     false,
                     decode_ms,
                     vocabulary,
+                    snippets,
                     recovery,
                 );
             }
@@ -734,6 +739,7 @@ fn process_live(
                 true,
                 decode_ms,
                 vocabulary,
+                snippets,
                 recovery,
             );
         }
@@ -757,6 +763,7 @@ fn process_live(
                 true,
                 result.asr_ms,
                 vocabulary,
+                snippets,
                 recovery,
             ),
             Ok(_) => session.progress.lock().unwrap().error = Some(error),
@@ -774,13 +781,14 @@ fn publish_live(
     final_update: bool,
     asr_ms: u128,
     vocabulary: &Vocabulary,
+    snippets: &[Snippet],
     recovery: Option<&Recovery>,
 ) {
     let mut progress = session.progress.lock().unwrap();
     if session.cancelled.load(Ordering::Relaxed) {
         return;
     }
-    let Some(update) = live::update(
+    let Some(mut update) = live::update(
         &progress.transcript.raw,
         &progress.transcript.text,
         snapshot,
@@ -789,6 +797,20 @@ fn publish_live(
     ) else {
         return;
     };
+    // Nothing has reached the window yet, so the whole dictation can still be a cue.
+    let untouched = !progress.offered && !progress.blocked;
+    if untouched && !final_update && progress.transcript.raw.is_empty() {
+        if snippets::could_become_cue(snippets, &update.text) {
+            // Hold these words. The next update will publish them in full.
+            return;
+        }
+    } else if untouched
+        && final_update
+        && let Some(expansion) = snippet_for(snippets, &update.raw, vocabulary)
+    {
+        update.text = expansion;
+        update.suffix = None;
+    }
     if let Some(suffix) = update.suffix {
         progress.pending.push_str(&suffix);
     } else if !progress.offered {
@@ -819,6 +841,7 @@ async fn process_segments(
     cleanup_available: bool,
     recovery: Option<Recovery>,
 ) {
+    let snippets: Arc<[Snippet]> = settings.snippets.clone().into();
     let requested = cleanup_available
         && session.profile != Profile::Literal
         && settings.cleanup_context != CleanupContext::Off;
@@ -846,12 +869,16 @@ async fn process_segments(
             .filter(|_| !session.progress.lock().unwrap().blocked);
         let engine = Arc::clone(&engine);
         let phrase_vocabulary = Arc::clone(&vocabulary);
+        let phrase_snippets = Arc::clone(&snippets);
         let profile = session.profile;
         let result = tokio::task::spawn_blocking(move || {
-            engine
-                .lock()
-                .unwrap()
-                .run(&samples, profile, &phrase_vocabulary, context.as_deref())
+            engine.lock().unwrap().run_unless(
+                &samples,
+                profile,
+                &phrase_vocabulary,
+                context.as_deref(),
+                |raw| snippet_for(&phrase_snippets, raw, &phrase_vocabulary).is_some(),
+            )
         })
         .await
         .context("process phrase")
@@ -861,26 +888,26 @@ async fn process_segments(
         }
         let mut progress = session.progress.lock().unwrap();
         match result {
-            Ok(mut result) if !result.raw.is_empty() => {
-                if session.live_corrections {
-                    let phrase = phrase_cleanup::correct(&result.raw);
-                    result.text = vocabulary.apply(&phrase);
-                }
+            Ok(result) if !result.raw.is_empty() => {
                 eprintln!(
                     "{}: ASR {} ms, cleanup {} ms",
                     profile.name(),
                     result.asr_ms,
                     result.cleanup_ms
                 );
-                if settings.suggest_words && profile != Profile::Literal {
-                    learned::observe(&result.text, &settings.custom_words);
+                let accepted = accept_phrase(
+                    &mut progress,
+                    result,
+                    &snippets,
+                    &vocabulary,
+                    session.live_corrections,
+                );
+                if let Some(text) = accepted
+                    && settings.suggest_words
+                    && profile != Profile::Literal
+                {
+                    learned::observe(&text, &settings.custom_words);
                 }
-                append_phrase(&mut progress.pending, &result.text);
-                append_phrase(&mut progress.transcript.raw, &result.raw);
-                append_phrase(&mut progress.transcript.text, &result.text);
-                progress.transcript.asr_ms += result.asr_ms;
-                progress.transcript.cleanup_ms += result.cleanup_ms;
-                progress.transcript.cleanup_fallback |= result.cleanup_fallback;
                 let checkpoint = recovery
                     .as_ref()
                     .map(|recovery| (recovery, progress.transcript.clone()));
@@ -894,6 +921,46 @@ async fn process_segments(
             }
         }
     }
+}
+
+/// The saved expansion when the heard phrase, before or after preferred
+/// spellings, is exactly an enabled cue.
+fn snippet_for(snippets: &[Snippet], raw: &str, vocabulary: &Vocabulary) -> Option<String> {
+    if snippets.is_empty() {
+        return None;
+    }
+    snippets::expansion(snippets, raw)
+        .or_else(|| snippets::expansion(snippets, &vocabulary.apply(raw)))
+        .map(str::to_owned)
+}
+
+/// Adds one transcribed phrase to the session. A snippet replaces the phrase
+/// with its exact expansion. Returns the dictated text when no snippet applied.
+fn accept_phrase(
+    progress: &mut Progress,
+    mut result: Transcript,
+    snippets: &[Snippet],
+    vocabulary: &Vocabulary,
+    live_corrections: bool,
+) -> Option<String> {
+    let dictated = if let Some(expansion) = snippet_for(snippets, &result.raw, vocabulary) {
+        snippets::append_expansion(&mut progress.pending, &expansion);
+        snippets::append_expansion(&mut progress.transcript.text, &expansion);
+        None
+    } else {
+        if live_corrections {
+            let phrase = phrase_cleanup::correct(&result.raw);
+            result.text = vocabulary.apply(&phrase);
+        }
+        append_phrase(&mut progress.pending, &result.text);
+        append_phrase(&mut progress.transcript.text, &result.text);
+        Some(result.text)
+    };
+    append_phrase(&mut progress.transcript.raw, &result.raw);
+    progress.transcript.asr_ms += result.asr_ms;
+    progress.transcript.cleanup_ms += result.cleanup_ms;
+    progress.transcript.cleanup_fallback |= result.cleanup_fallback;
+    dictated
 }
 
 fn transcript_text(transcript: &Transcript, raw: bool) -> &str {
@@ -1002,12 +1069,12 @@ mod tests {
         };
         let vocabulary = Vocabulary::default();
         let mut state = State::default();
-        publish_live(&session, "Please open", false, 1, &vocabulary, None);
+        publish_live(&session, "Please open", false, 1, &vocabulary, &[], None);
         assert_eq!(
             DictationService::take_pending(&mut state, &session, 1),
             ("Please".to_owned(), true)
         );
-        publish_live(&session, "Open the door.", true, 2, &vocabulary, None);
+        publish_live(&session, "Open the door.", true, 2, &vocabulary, &[], None);
         let progress = session.progress.lock().unwrap();
         assert!(progress.pending.is_empty());
         assert!(progress.blocked);
@@ -1043,5 +1110,171 @@ mod tests {
         drop(sender);
         assert_eq!(wait_for_field(receiver).await, None);
         assert_eq!(wait_for_field(capture_field(0)).await, None);
+    }
+
+    const SIGN_OFF: &str = "Kind regards,\n\tTrevor\n";
+
+    fn sign_off() -> Vec<Snippet> {
+        vec![Snippet {
+            cue: "sign off".into(),
+            expansion: SIGN_OFF.into(),
+            enabled: true,
+        }]
+    }
+
+    fn live_session() -> Session {
+        Session {
+            token: 1,
+            window: 1,
+            browser_token: None,
+            profile: Profile::Literal,
+            auto_insert: true,
+            pid: 0,
+            sender: String::new(),
+            save_history: false,
+            live_corrections: false,
+            field: capture_field(0),
+            cancelled: AtomicBool::new(false),
+            progress: Mutex::new(Progress::default()),
+        }
+    }
+
+    fn phrase(raw: &str, text: &str) -> Transcript {
+        Transcript {
+            raw: raw.into(),
+            text: text.into(),
+            asr_ms: 5,
+            cleanup_ms: 7,
+            cleanup_fallback: false,
+        }
+    }
+
+    #[test]
+    fn a_snippet_phrase_inserts_the_exact_expansion_instead_of_cleaned_text() {
+        let vocabulary = Vocabulary::default();
+        let mut progress = Progress::default();
+        let dictated = accept_phrase(
+            &mut progress,
+            phrase("Thanks for the update.", "Thanks for the update!"),
+            &sign_off(),
+            &vocabulary,
+            false,
+        );
+        assert_eq!(dictated.as_deref(), Some("Thanks for the update!"));
+        // A cleanup model could have rewritten the cue. The expansion ignores it.
+        let dictated = accept_phrase(
+            &mut progress,
+            phrase("Sign off.", "Sign-off."),
+            &sign_off(),
+            &vocabulary,
+            false,
+        );
+        assert_eq!(dictated, None);
+        let expected = format!("Thanks for the update! {SIGN_OFF}");
+        assert_eq!(progress.pending, expected);
+        assert_eq!(progress.transcript.text, expected);
+        assert_eq!(progress.transcript.raw, "Thanks for the update. Sign off.");
+
+        let mut alone = Progress::default();
+        accept_phrase(
+            &mut alone,
+            phrase("sign off", "sign off"),
+            &sign_off(),
+            &vocabulary,
+            true,
+        );
+        assert_eq!(alone.pending.as_bytes(), SIGN_OFF.as_bytes());
+    }
+
+    #[test]
+    fn a_cue_inside_a_longer_phrase_is_dictated_normally() {
+        let vocabulary = Vocabulary::default();
+        let mut progress = Progress::default();
+        let dictated = accept_phrase(
+            &mut progress,
+            phrase("Please sign off on this.", "Please sign off on this."),
+            &sign_off(),
+            &vocabulary,
+            false,
+        );
+        assert_eq!(dictated.as_deref(), Some("Please sign off on this."));
+        assert_eq!(progress.pending, "Please sign off on this.");
+    }
+
+    #[test]
+    fn a_cue_matches_after_preferred_spellings() -> Result<()> {
+        let vocabulary = Vocabulary::new(&[crate::settings::CustomWord {
+            word: "DelphiScribe".into(),
+            heard_as: Some("Delphi Scribe".into()),
+        }])?;
+        let snippets = vec![Snippet {
+            cue: "DelphiScribe link".into(),
+            expansion: "https://example.com/delphiscribe".into(),
+            enabled: true,
+        }];
+        assert_eq!(
+            snippet_for(&snippets, "Delphi Scribe link.", &vocabulary).as_deref(),
+            Some("https://example.com/delphiscribe")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_dictation_holds_a_possible_cue_and_inserts_the_expansion() {
+        let session = live_session();
+        let vocabulary = Vocabulary::default();
+        let snippets = sign_off();
+        let mut state = State::default();
+        publish_live(&session, "Sign of", false, 1, &vocabulary, &snippets, None);
+        assert_eq!(
+            DictationService::take_pending(&mut state, &session, 1),
+            (String::new(), true)
+        );
+        publish_live(&session, "Sign off.", true, 2, &vocabulary, &snippets, None);
+        assert_eq!(
+            DictationService::take_pending(&mut state, &session, 1),
+            (SIGN_OFF.to_owned(), true)
+        );
+        assert_eq!(session.progress.lock().unwrap().transcript.raw, "Sign off.");
+    }
+
+    #[test]
+    fn live_dictation_releases_held_words_once_they_are_not_a_cue() {
+        let session = live_session();
+        let vocabulary = Vocabulary::default();
+        let snippets = sign_off();
+        let mut state = State::default();
+        publish_live(&session, "Sign th", false, 1, &vocabulary, &snippets, None);
+        assert_eq!(
+            DictationService::take_pending(&mut state, &session, 1).0,
+            ""
+        );
+        publish_live(
+            &session,
+            "Sign the for",
+            false,
+            2,
+            &vocabulary,
+            &snippets,
+            None,
+        );
+        assert_eq!(
+            DictationService::take_pending(&mut state, &session, 1).0,
+            "Sign the"
+        );
+        // Once text is in the window, a final cue is dictated as spoken.
+        publish_live(
+            &session,
+            "Sign the form. Sign off.",
+            true,
+            3,
+            &vocabulary,
+            &snippets,
+            None,
+        );
+        assert_eq!(
+            DictationService::take_pending(&mut state, &session, 1).0,
+            " form. Sign off."
+        );
     }
 }

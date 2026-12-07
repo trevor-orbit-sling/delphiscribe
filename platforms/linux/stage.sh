@@ -47,12 +47,12 @@ for file in "$repo/chrome/"{manifest.json,profile.mjs,worker.js}; do
 done
 
 extension="$prefix/share/gnome-shell/extensions/$uuid"
-for name in metadata.json extension.js overlay.js wave.js timing.js delphiscribe-symbolic.svg; do
+for name in metadata.json extension.js overlay.js wave.js timing.js hotkeys.js editing.js chip.js delphiscribe-symbolic.svg; do
     install -Dm644 "$repo/gnome/$uuid/$name" "$extension/$name"
 done
 (
     cd -- "$extension"
-    zip -q -X "$share/$uuid.shell-extension.zip" metadata.json extension.js overlay.js wave.js timing.js delphiscribe-symbolic.svg
+    zip -q -X "$share/$uuid.shell-extension.zip" metadata.json extension.js overlay.js wave.js timing.js hotkeys.js editing.js chip.js delphiscribe-symbolic.svg
 )
 
 install -Dm644 "$repo/assets/brand/delphiscribe.svg" "$prefix/share/icons/hicolor/scalable/apps/$app.svg"

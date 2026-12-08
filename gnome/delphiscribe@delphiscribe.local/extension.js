@@ -656,6 +656,18 @@ export default class DelphiScribe extends Extension {
 
     _openPreview(session, result) {
         session.result = result;
+        try {
+            this._showPreview(session, result);
+        } catch (error) {
+            // A preview that fails to build must not leave the edit hanging silently.
+            console.error('delphiscribe: preview failed', error);
+            this._closePreview();
+            this._offerEditCopy(session, 'The preview couldn’t open, so nothing was replaced.');
+            this._clear();
+        }
+    }
+
+    _showPreview(session, result) {
         const preview = new Preview({
             window: session.window,
             original: result.original,

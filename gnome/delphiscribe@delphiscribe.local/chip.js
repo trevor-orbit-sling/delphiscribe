@@ -158,6 +158,14 @@ export class Chip {
     }
 }
 
+function grabHoldsKeyboard(grab) {
+    if (typeof grab.is_revoked === 'function' && grab.is_revoked())
+        return false;
+    if (typeof grab.get_seat_state === 'function' && Clutter.GrabState)
+        return grab.get_seat_state() === Clutter.GrabState.ALL;
+    return true;
+}
+
 function button(label, primary, onClick) {
     const widget = new St.Button({
         label, style: primary ? PRIMARY_STYLE : BUTTON_STYLE, can_focus: false, reactive: true,
@@ -181,7 +189,7 @@ export class Preview {
 
         // A full-screen layer catches clicks outside the panel, which cancel.
         this._layer = new St.Widget({reactive: true, can_focus: true, layout_manager: new Clutter.FixedLayout()});
-        this._panel = new St.BoxLayout({vertical: true, reactive: true, style: PANEL_STYLE});
+        this._panel = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, reactive: true, style: PANEL_STYLE});
         this._title = new St.Label({text: 'Replace with this?', style: 'font-weight: 600; font-size: 12.5px; color: #f4b942;'});
         this._panel.add_child(this._title);
 
@@ -240,9 +248,10 @@ export class Preview {
         }
         if (!this._grab)
             return false;
-        // Shell may grant the grab without a keyboard grab, as when another
-        // popup has one. Then keys could reach the app, so close at once.
-        if ((this._grab.get_seat_state?.() ?? Clutter.GrabState.ALL) !== Clutter.GrabState.ALL) {
+        // Keys must not reach the app while the preview is open. Older GNOME
+        // can grant a grab without the keyboard; GNOME 51 grabs are whole but
+        // can be revoked. Either way, close at once.
+        if (!grabHoldsKeyboard(this._grab)) {
             this.close();
             return false;
         }

@@ -713,7 +713,12 @@ impl DictationService {
             }
             let progress = session.progress.lock().unwrap();
             let instruction = progress.transcript.raw.trim().to_owned();
-            if instruction.is_empty() {
+            eprintln!(
+                "timing: edit instruction {} chars, {} words",
+                instruction.chars().count(),
+                instruction.split_whitespace().count()
+            );
+            if !edit::is_instruction(&instruction) {
                 if let Some(error) = capture_error.as_ref().or(progress.error.as_ref()) {
                     eprintln!("Couldn’t hear the edit instruction ({error:#}).");
                 } else if let Some(error) = worker_error {

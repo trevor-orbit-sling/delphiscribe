@@ -278,6 +278,9 @@ pub fn sanitize(reply: &str, original: &str, instruction: &str) -> Result<String
     if text.contains("<text>") || text.contains("</text>") || text.starts_with("Instruction:") {
         return Err("The model's reply was not a rewrite. Nothing was changed.");
     }
+    if is_acknowledgement(&text) && !is_acknowledgement(original) {
+        return Err("The model answered instead of editing. Nothing was changed.");
+    }
     // A small model sometimes returns the spoken instruction as the new text.
     if letters(&text) == letters(instruction) && letters(&text) != letters(original) {
         return Err("The model repeated the instruction instead of editing. Nothing was changed.");
@@ -285,6 +288,37 @@ pub fn sanitize(reply: &str, original: &str, instruction: &str) -> Result<String
     let leading = &original[..original.len() - original.trim_start().len()];
     let trailing = &original[original.trim_end().len()..];
     Ok(format!("{leading}{text}{trailing}"))
+}
+
+/// Whether a transcribed instruction says anything a rewrite could follow.
+/// Silence often transcribes as a lone full stop or a hesitation sound.
+pub fn is_instruction(instruction: &str) -> bool {
+    const FILLERS: [&str; 10] = [
+        "um", "uh", "erm", "er", "hmm", "mm", "ah", "oh", "okay", "ok",
+    ];
+    instruction
+        .split(|character: char| !character.is_alphanumeric() && character != '\'')
+        .filter(|word| !word.is_empty())
+        .any(|word| !FILLERS.contains(&word.to_lowercase().as_str()))
+}
+
+/// A reply that only acknowledges the request instead of rewriting the text.
+fn is_acknowledgement(text: &str) -> bool {
+    const REPLIES: [&str; 9] = [
+        "sure",
+        "okay",
+        "ok",
+        "of course",
+        "certainly",
+        "got it",
+        "done",
+        "will do",
+        "understood",
+    ];
+    let words = text
+        .trim_matches(|character: char| !character.is_alphanumeric())
+        .to_lowercase();
+    REPLIES.contains(&words.as_str())
 }
 
 /// Lowercase letters and digits only, to compare texts that differ in punctuation.
@@ -298,6 +332,37 @@ fn letters(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_and_hesitation_are_not_instructions() {
+        for heard in ["", ".", "Hmm.", "Um, uh.", "Okay."] {
+            assert!(!is_instruction(heard), "{heard:?}");
+        }
+        for heard in ["Shorter.", "make it formal", "Um, make it a question."] {
+            assert!(is_instruction(heard), "{heard:?}");
+        }
+    }
+
+    #[test]
+    fn an_acknowledgement_is_not_a_rewrite() {
+        assert!(
+            sanitize(
+                "Sure.",
+                "All right, let's check this out.",
+                "make it shorter"
+            )
+            .is_err()
+        );
+        assert!(sanitize("Sure", "Sure", "keep it").is_ok());
+        assert!(
+            sanitize(
+                "Sure thing, see you then.",
+                "ok see you",
+                "make it friendlier"
+            )
+            .is_ok()
+        );
+    }
 
     fn node(path: &str) -> Node {
         (":1.7".to_owned(), path.try_into().unwrap())

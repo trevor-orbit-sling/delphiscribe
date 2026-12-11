@@ -6,6 +6,8 @@
 
 Hold a key and speak. Your words appear in the app you’re already using, whether you’re writing an email, taking notes, or working through a draft. A glow around the window shows where your words are going.
 
+**DelphiScribe is in beta.** Your mileage may vary with your microphone, operating system, and the app you’re dictating into. Try a sentence in your usual editor to see how it works for you.
+
 **[Download the desktop preview](https://github.com/trevor-orbit-sling/delphiscribe/releases/tag/v0.1.2)**
 
 - **Windows** · x64 ZIP · [Setup guide](platforms/windows/README.md)

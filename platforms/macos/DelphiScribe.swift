@@ -454,7 +454,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func openGuide() {
-        if let url = Bundle.main.url(forResource: "Getting Started", withExtension: "md") {
+        if let url = Bundle.main.url(forResource: "Getting Started", withExtension: "html") {
             NSWorkspace.shared.open(url)
         }
     }

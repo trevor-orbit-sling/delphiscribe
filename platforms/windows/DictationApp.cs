@@ -98,9 +98,9 @@ internal sealed class DictationApp : ApplicationContext
             SavePreferences();
         };
         menu.Items.Add(sounds);
-        string guide = Path.Combine(AppContext.BaseDirectory, "Settings.html");
+        string guide = Path.Combine(AppContext.BaseDirectory, "Getting Started.html");
         if (File.Exists(guide))
-            menu.Items.Add("Open settings guide", null, (_, _) => OpenGuide(guide));
+            menu.Items.Add("Getting started", null, (_, _) => OpenGuide(guide));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit DelphiScribe", null, (_, _) => ExitThread());
         return menu;
@@ -381,7 +381,7 @@ internal sealed class DictationApp : ApplicationContext
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            Status("Open Settings.html from the DelphiScribe folder.", notify: true);
+            Status("Open Getting Started.html from the DelphiScribe folder.", notify: true);
         }
     }
 

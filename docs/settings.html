@@ -346,8 +346,8 @@
         <p>Open <strong>DelphiScribe</strong> from your applications menu or run <code>delphiscribe settings</code>.</p>
         <ol>
           <li>Place your cursor where you want the text to go.</li>
-          <li>Hold <kbd>F8</kbd> and speak. With pause insertion enabled, finished phrases appear as you pause.</li>
-          <li>Release <kbd>F8</kbd> to finish. Press <kbd>Escape</kbd> to cancel the part that remains.</li>
+          <li>Hold your <strong>Dictation key</strong> (usually <kbd>F8</kbd>) and speak. With pause insertion enabled, finished phrases appear as you pause.</li>
+          <li>Release the key to finish, or tap once to start a hands-free recording and tap again when you finish speaking. Press <kbd>Escape</kbd> to cancel the part that remains.</li>
         </ol>
         <p class="note">Text already inserted stays in the editor. If focus moves, see <a href="#recovery">Recovery and setup</a>.</p>
       </section>
@@ -388,7 +388,7 @@
           <p>Choose how you record. A bar with <strong>Save changes</strong> and <strong>Discard</strong> appears at the bottom of the window when you change a setting. Save with <strong>Save changes</strong> or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>.</p>
           <dl class="details">
             <div><dt>Dictation key</dt><dd>Tap it to start recording and tap again to stop, or hold it and release to stop. Click the key and press a function key or a combination with Ctrl or Alt. Choose from common keys for Pause and Scroll Lock. Save and restart the daemon.</dd></div>
-            <div><dt>Edit key</dt><dd>Select text, or dictate first, then tap or hold the edit key and say what to change, such as “make this shorter”. A preview shows the old text struck through and the rewrite. Press <kbd>Enter</kbd> to replace, <kbd>Esc</kbd> to cancel, the edit key to try again, or <kbd>C</kbd> to copy. Your app’s own undo restores the original. In apps that don’t share their text, such as Electron apps, editing reads the selection directly and never touches the clipboard. Editing uses the larger cleanup model when it is downloaded, otherwise the small one.</dd></div>
+            <div><dt>Edit key</dt><dd>Look for the key shown in General. DelphiScribe tries Scroll Lock, then Pause, then a function key. Select text, or dictate first, then tap or hold the edit key and say what to change, such as “make this shorter”. A preview shows the old text struck through and the rewrite. Press <kbd>Enter</kbd> to replace, <kbd>Esc</kbd> to cancel, the edit key to try again, or <kbd>C</kbd> to copy. Your app’s own undo restores the original. In apps that don’t share their text, such as Electron apps, editing reads the selection directly and never touches the clipboard. Editing uses the larger cleanup model when it is downloaded, otherwise the small one.</dd></div>
             <div><dt>Detected keys and clashes</dt><dd>Until you choose keys, DelphiScribe picks ones your keyboard has and GNOME doesn’t use, and marks them <strong>Detected</strong>. A key GNOME or a custom shortcut already uses shows a warning under it.</dd></div>
             <div><dt>Peripheral key</dt><dd>Appears only if you saved one before. It starts and stops recording for a button that sends a keyboard key.</dd></div>
             <div><dt>Show a tip after inserting</dt><dd>After a dictation, a small note near the text names the edit key. It stops by itself after 20 dictations. Turn it on or off here.</dd></div>
@@ -446,7 +446,7 @@
 
         <section class="topic">
           <h2 class="topic-heading" id="recovery" tabindex="-1">Recovery and setup</h2>
-          <p>On GNOME, choose <strong>Copy last dictation</strong> in the top bar, or press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd>. In <strong>Settings → History</strong>, you can enable text-only history and copy raw or formatted text from a saved dictation.</p>
+          <p>On GNOME, click <strong>Copy</strong> on the message if your dictation could not be inserted. If the original window closes, use <strong>Copy dictation</strong> in the notification. You can also choose <strong>Copy last dictation</strong> in the top bar or press <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd>. In <strong>Settings → History</strong>, you can enable text-only history and copy raw or formatted text from a saved dictation.</p>
           <p>If a window changes or insertion fails, retrieve the latest transcript. Add <code>--raw</code> for the model’s original wording.</p>
           <div class="command">
             <pre><code id="recover-command">delphiscribe last</code></pre>

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Getting started on Mac · DelphiScribe</title>
+  <link rel="stylesheet" href="desktop.css">
+</head>
+<body class="guide">
+  <header><span class="brand">DelphiScribe</span><small>macOS · Apple silicon</small></header>
+  <main>
+    <h1>Your first dictation</h1>
+    <p class="intro">DelphiScribe lives in the menu bar. Click its <svg aria-hidden="true" width="20" height="20" viewBox="4 4 54 54"><path d="M12 45 31 13 50 45H36l-4-8-5 13-4-9-3 4h-8" fill="none" stroke="currentColor" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/></svg> delta icon to set up your microphone and choose your speech model.</p>
+    <section>
+      <h2>Set up Live English</h2>
+      <ol>
+        <li>Unzip the download, move <strong>DelphiScribe.app</strong> into Applications, and open it.</li>
+        <li>Choose <strong>Set Up Permissions…</strong> in the menu bar. In System Settings, allow Microphone to hear your voice, Input Monitoring to detect the shortcut, and Accessibility to insert your words. Reopen DelphiScribe if prompted.</li>
+        <li><a href="https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b1/parakeet-unified-en-0.6b-Q4_K_M.gguf">Download the English speech model</a> (477 MB). Keep the GGUF file somewhere permanent. Use <strong>Choose Local Model…</strong> to select it.</li>
+        <li>Click in a TextEdit document. Hold <kbd>F8</kbd>, say a sentence, then release. If F8 controls media, hold <kbd>Fn</kbd> with <kbd>F8</kbd>. Press <kbd>Esc</kbd> to cancel the remaining text.</li>
+      </ol>
+    </section>
+    <section>
+      <h2>If your words don’t appear</h2>
+      <p>The outline marks the receiving window. If you switch apps or an editor refuses input, choose <strong>Copy Last Dictation</strong> from the menu bar and paste into your document.</p>
+    </section>
+  </main>
+</body>
+</html>

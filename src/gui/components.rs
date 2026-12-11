@@ -157,6 +157,31 @@ pub(super) fn help(ui: &mut Ui, text: &str) {
     quiet_label(ui, text);
 }
 
+/// Keep the outcome and recovery instructions readable at compact widths.
+pub(super) fn error_notice(ui: &mut Ui, message: &str) {
+    let palette = Palette::for_theme(ui.ctx().theme());
+    let (title, detail) = message.split_once(". ").unwrap_or((message, ""));
+    Frame::new()
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0, palette.error.gamma_multiply(0.75)))
+        .shadow(egui::Shadow {
+            offset: [0, 0],
+            blur: 6,
+            spread: 1,
+            color: palette.error.gamma_multiply(0.18),
+        })
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(heavy(title).color(palette.error)).wrap());
+                if !detail.is_empty() {
+                    help(ui, detail);
+                }
+            });
+        });
+}
+
 /// Supporting text that names the control after it.
 pub(super) fn quiet_label(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Label::new(RichText::new(text).small().weak()).wrap_mode(TextWrapMode::Wrap))

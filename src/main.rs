@@ -203,17 +203,18 @@ async fn main() -> Result<()> {
         } => {
             let (settings, detected) = Settings::load_resolved(&shortcuts::KeyEnvironment::read())?;
             if let Some(key) = &detected.dictation {
-                eprintln!("No dictation key saved. Using {key}, which is free on this computer.");
+                eprintln!("Auto-selected dictation key: {}", shortcuts::label(key));
             }
             if let Some(key) = &detected.edit {
-                eprintln!("No edit key saved. Using {key}, which is free on this computer.");
+                eprintln!("Auto-selected edit key: {}", shortcuts::label(key));
             }
             let language = cli.language.unwrap_or(settings.language);
             let live = *live || (!phrase && settings.live_english && language.supports_live());
             let config = cli.models(live, language, settings.cleanup_model)?;
             let recovery = save_last.then(Recovery::new).transpose()?;
             let hotkey = hotkey.clone().unwrap_or_else(|| settings.hotkey.clone());
-            let edit_key = settings.edit_key().to_owned();
+            let dictation_label = shortcuts::label(&hotkey);
+            let edit_label = shortcuts::label(settings.edit_key());
             let editor = EditorConfig {
                 llama: cli.runtime.join("llama/llama-server"),
                 model_dir: model_store::directory().ok(),
@@ -243,7 +244,7 @@ async fn main() -> Result<()> {
                 "phrase dictation"
             };
             eprintln!(
-                "DelphiScribe {mode} ready on {backend}. Tap or hold {hotkey} to dictate and {edit_key} to edit, with the GNOME extension enabled."
+                "DelphiScribe {mode} ready on {backend}. Tap or hold {dictation_label} to dictate and {edit_label} to edit, with the GNOME extension enabled."
             );
             let mut terminate = signal(SignalKind::terminate())?;
             tokio::select! {

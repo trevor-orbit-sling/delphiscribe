@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Getting started on Windows · DelphiScribe</title>
+  <link rel="stylesheet" href="desktop.css">
+</head>
+<body class="guide">
+  <header><span class="brand">DelphiScribe</span><small>Windows · x64</small></header>
+  <main>
+    <h1>Your first dictation</h1>
+    <p class="intro">DelphiScribe lives in the taskbar notification area. Its menu shows when the microphone shortcut is ready.</p>
+    <section>
+      <h2>Set up Live English</h2>
+      <ol>
+        <li>Extract the entire ZIP. Keep the folder together and open <strong>DelphiScribe.exe</strong>. Right-click the DelphiScribe icon near the clock. Windows may put it under <strong>Show hidden icons</strong>.</li>
+        <li><a href="https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/843b1b1/parakeet-unified-en-0.6b-Q4_K_M.gguf">Download the English speech model</a> (477 MB). Keep the GGUF file somewhere permanent. Choose <strong>Choose local model…</strong> from the tray and select that file.</li>
+        <li>When the menu shows <strong>Ready</strong>, open Notepad and click in a blank document. Hold <kbd>F8</kbd>, say a sentence, then release. The outline marks the receiving window. Press <kbd>Esc</kbd> to cancel the remaining text.</li>
+      </ol>
+    </section>
+    <section>
+      <h2>If your words don’t appear</h2>
+      <p>Choose <strong>Copy last transcript</strong> in the tray and paste into your document. If recording cannot start, open Windows microphone privacy settings and enable microphone access for desktop apps. Try Notepad again in a regular, non-elevated window.</p>
+    </section>
+  </main>
+</body>
+</html>

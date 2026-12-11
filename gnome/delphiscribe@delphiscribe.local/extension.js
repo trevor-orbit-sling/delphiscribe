@@ -114,6 +114,7 @@ export default class DelphiScribe extends Extension {
     enable() {
         this._overlay = new Overlay();
         this._chip = new Chip();
+        this._recoveryChip = new Chip({recovery: true});
         this._preview = null;
         this._tracker = Shell.WindowTracker.get_default();
         this._gesture = new KeyGesture();
@@ -179,8 +180,10 @@ export default class DelphiScribe extends Extension {
                 }
             })],
             [Main.sessionMode, Main.sessionMode.connect('updated', () => {
-                if (Main.sessionMode.isLocked)
+                if (Main.sessionMode.isLocked) {
+                    this._recoveryChip.unavailable();
                     this._cancel();
+                }
             })],
             [Main.overview, Main.overview.connect('showing', () => this._cancel())],
         ];
@@ -203,6 +206,7 @@ export default class DelphiScribe extends Extension {
         this._panelStatus = null;
         this._overlay.destroy();
         this._overlay = null;
+        this._recoveryChip.destroy();
         this._chip.destroy();
         this._chip = null;
         this._lastInsertion = null;
@@ -721,7 +725,7 @@ export default class DelphiScribe extends Extension {
             break;
         }
         case 'replace':
-            this._replace(session, preview);
+            this._replace(session);
             break;
         }
     }
@@ -731,32 +735,38 @@ export default class DelphiScribe extends Extension {
      * the same window, field and text, and then that exactly the target is
      * selected. The app's own undo restores the original.
      */
-    async _replace(session, preview) {
+    async _replace(session) {
         if (session.replacing)
             return;
         session.replacing = true;
-        preview.busy('Checking the text…');
+        // AT-SPI reports the editor's focused field only after the modal releases
+        // the keyboard. Check the window again after every asynchronous read.
+        this._closePreview();
+        await delay(40);
         const verify = stage => call(session.owner, 'VerifyEdit', '(tts)',
             [session.token, windowId(session.window), stage], 1500).then(([ok]) => ok).catch(() => false);
-        const unchanged = session.fallback
-            ? await this._fallbackStillSelected(session)
-            : await verify('target');
-        if (this._preview !== preview || this._session !== session)
-            return;
-        if (!unchanged) {
-            session.replacing = false;
-            preview.busy('');
-            preview.replaceUnavailable('The text changed after you started editing. Copy the rewrite instead.');
-            return;
-        }
-        this._closePreview();
-        // Give the app its keyboard focus back from the preview.
-        await delay(40);
         if (this._session !== session)
             return;
         if (!this._sameTarget(session)) {
             this._offerEditCopy(session, 'The original window lost focus, so nothing was replaced.');
             this._clear();
+            return;
+        }
+        const revision = session.focusRevision;
+        const unchanged = session.fallback
+            ? await this._fallbackStillSelected(session)
+            : await verify('target');
+        if (this._session !== session)
+            return;
+        if (revision !== session.focusRevision || !this._sameTarget(session)) {
+            this._offerEditCopy(session, 'The original window lost focus, so nothing was replaced.');
+            this._clear();
+            return;
+        }
+        if (!unchanged) {
+            session.replacing = false;
+            this._openPreview(session, session.result);
+            this._preview?.replaceUnavailable('The text changed after you started editing. Copy the rewrite instead.');
             return;
         }
         const steps = graphemeCount(session.result.original);
@@ -805,11 +815,10 @@ export default class DelphiScribe extends Extension {
 
     /** Offer the rewrite on the clipboard after a replace that could not be done safely. */
     _offerEditCopy(session, reason) {
-        const text = session.result?.rewritten?.trim();
-        if (!text)
+        const text = session.result?.rewritten;
+        if (!text?.trim())
             return;
-        this._chip.show(session.window, MESSAGES.notReplaced, {tone: 'error'});
-        this._copyNotice('Rewrite ready to copy', reason, text, 'Copy rewrite');
+        this._copyNotice(session, 'Couldn’t replace text', reason, text, 'Copy rewrite');
     }
 
     _failEdit(session, message, error) {
@@ -916,8 +925,13 @@ export default class DelphiScribe extends Extension {
             await session.delivery;
             if (this._session === session) {
                 if (session.recoveryReason) {
-                    if (await this._notifyRecovery(session) && !session.closedTarget) {
-                        this._chip.show(session.window, MESSAGES.notInserted, {tone: 'error'});
+                    const offered = await this._notifyRecovery(session);
+                    if (!offered && this._session === session) {
+                        const message = 'Couldn’t retrieve the transcript. Try dictating again.';
+                        if (session.closedTarget)
+                            Main.notify('DelphiScribe', message);
+                        else
+                            this._chip.show(session.window, message, {tone: 'error', nearCaret: false});
                     }
                 } else if (session.inserted) {
                     this._recordInsertion(session.window, session.inserted);
@@ -982,30 +996,53 @@ export default class DelphiScribe extends Extension {
     async _notifyRecovery(session) {
         const [transcript] = await call(session.owner, 'SessionTranscript', '(t)', [session.token], 550)
             .catch(() => ['']);
-        if (this._session !== session || !transcript)
+        if (this._session !== session || !transcript.trim())
             return false;
         console.log(`delphiscribe: copy notice offered ${afterRelease(session.releasedAt, GLib.get_monotonic_time())} ` +
             `(${session.recoveryReason})`);
-        this._copyNotice('Dictation ready to copy', session.recoveryReason, transcript, 'Copy dictation');
+        this._copyNotice(session, 'Couldn’t insert dictation', session.recoveryReason, transcript, 'Copy dictation');
         return true;
     }
 
-    _copyNotice(title, body, text, label) {
+    _copyNotice(session, title, reason, text, label) {
+        this._recoveryChip.hide();
         this._recoveryNotice?.destroy(MessageTray.NotificationDestroyedReason.REPLACED);
-        const source = MessageTray.getSystemSource();
-        const notification = new MessageTray.Notification({source, title, body});
         const copy = () => {
-            if (!Main.sessionMode.isLocked)
-                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+            if (Main.sessionMode.isLocked)
+                return false;
+            try {
+                copyText(text);
+                return true;
+            } catch (error) {
+                console.error(error);
+                return false;
+            }
         };
-        notification.connect('activated', copy);
-        notification.addAction(label, copy);
-        notification.connect('destroy', () => {
-            if (this._recoveryNotice === notification)
-                this._recoveryNotice = null;
-        });
-        this._recoveryNotice = notification;
-        source.addNotification(notification);
+        const notify = () => {
+            const source = MessageTray.getSystemSource();
+            const notification = new MessageTray.Notification({source, title, body: reason, resident: true});
+            const activate = () => {
+                if (copy())
+                    notification.destroy(MessageTray.NotificationDestroyedReason.DISMISSED);
+                else if (!Main.sessionMode.isLocked)
+                    notification.body = 'Couldn’t copy. Try again.';
+            };
+            notification.connect('activated', activate);
+            notification.addAction(label, activate);
+            notification.connect('destroy', () => {
+                if (this._recoveryNotice === notification)
+                    this._recoveryNotice = null;
+            });
+            this._recoveryNotice = notification;
+            source.addNotification(notification);
+        };
+        if (session.closedTarget || Main.sessionMode.isLocked) {
+            notify();
+        } else {
+            this._recoveryChip.show(session.window, title, {
+                tone: 'error', persistent: true, nearCaret: false, onCopy: copy, onUnavailable: notify,
+            });
+        }
     }
 
     async _updateContextStatus(session) {

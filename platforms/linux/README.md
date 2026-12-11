@@ -8,7 +8,7 @@ Open **DelphiScribe** from your app menu or double-click the AppImage. To run ex
 
 1. Run `delphiscribe install-live-model` once to download the local English model.
 2. Enable `delphiscribe@delphiscribe.local` in GNOME Extensions after signing in again. If you are using the AppImage, run `./DelphiScribe-0.1.2-x86_64.AppImage install-extension` before enabling it.
-3. Run `delphiscribe serve --live` in a terminal. Hold or tap F8 in an editable field and speak. Settings shows the key chosen for your keyboard.
+3. Run `delphiscribe serve --live` in a terminal. Focus an editable field and hold the **Dictation key** shown in General settings (usually F8). Release to finish, or tap once to start and again to stop.
 
 The GNOME top-bar icon opens Settings or Learned words. On KDE Plasma, use **DelphiScribe Tray** from the launcher or run `delphiscribe tray` to add the icon to the system tray.
 

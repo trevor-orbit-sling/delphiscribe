@@ -46,10 +46,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination (Join-Path $stage 'Readme.md')
     $assetReadme = Join-Path (Split-Path (Split-Path $source)) 'assets/README.md'
     Copy-Item -LiteralPath $assetReadme -Destination (Join-Path $stage 'sounds/Attribution.md')
-    $manual = Join-Path (Split-Path (Split-Path $source)) 'docs/settings.html'
-    if (Test-Path -LiteralPath $manual -PathType Leaf) {
-        Copy-Item -LiteralPath $manual -Destination (Join-Path $stage 'Settings.html')
-    }
+    $docs = Join-Path (Split-Path (Split-Path $source)) 'docs'
+    Copy-Item -LiteralPath (Join-Path $docs 'windows.html') -Destination (Join-Path $stage 'Getting Started.html')
+    Copy-Item -LiteralPath (Join-Path $docs 'desktop.css') -Destination $stage
 
     $zipName = "$name.zip"
     $zip = Join-Path $stageRoot $zipName

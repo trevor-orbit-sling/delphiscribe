@@ -82,7 +82,8 @@ for size in 16 32 128 256 512; do
     sips -z "$retina" "$retina" "$repo/assets/brand/delphiscribe.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$contents/Resources/DelphiScribe.icns"
-install -m 0644 "$here/README.md" "$contents/Resources/Getting Started.md"
+install -m 0644 "$repo/docs/macos.html" "$contents/Resources/Getting Started.html"
+install -m 0644 "$repo/docs/desktop.css" "$contents/Resources/"
 
 # Ad-hoc signatures support local testing. Distributable signing and notarization
 # can be applied by a release owner without putting secrets in this repository.

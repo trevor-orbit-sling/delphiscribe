@@ -8,7 +8,7 @@ Hold a key and speak. Your words appear in the app you’re already using, wheth
 
 **DelphiScribe is in beta.** Your mileage may vary with your microphone, operating system, and the app you’re dictating into. Try a sentence in your usual editor to see how it works for you.
 
-**[Download the desktop preview](https://github.com/trevor-orbit-sling/delphiscribe/releases/tag/v0.1.2)**
+**[Download DelphiScribe 0.1.3 Beta](https://github.com/trevor-orbit-sling/delphiscribe/releases/tag/v0.1.3)**
 
 - **Windows** · x64 ZIP · [Setup guide](platforms/windows/README.md)
 - **Mac** · Apple silicon ZIP · [Setup guide](platforms/macos/README.md)

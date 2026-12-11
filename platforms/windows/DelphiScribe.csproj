@@ -9,7 +9,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>../../assets/brand/delphiscribe.ico</ApplicationIcon>
     <AssemblyName>DelphiScribe</AssemblyName>
-    <Version>0.1.2</Version>
+    <Version>0.1.3</Version>
     <RootNamespace>DelphiScribe</RootNamespace>
   </PropertyGroup>
   <ItemGroup>

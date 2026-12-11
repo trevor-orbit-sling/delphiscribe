@@ -14,7 +14,10 @@ use crate::{
     settings::{CleanupModel, Settings},
 };
 
-use super::{caption, card, divider, field, group, group_header, heavy, help, select_option};
+use super::{
+    Palette, caption, card, divider, error_notice, field, group, group_header, heavy, help,
+    select_option,
+};
 
 type Checks = [Result<Status, String>; CATALOG.len()];
 
@@ -50,7 +53,7 @@ pub(super) struct ModelPage {
     checks: Option<Checks>,
     checking: Option<mpsc::Receiver<Checks>>,
     job: Option<Job>,
-    notice: Option<(usize, Result<Status, String>)>,
+    notices: [Option<Result<Status, String>>; CATALOG.len()],
 }
 
 impl ModelPage {
@@ -77,7 +80,7 @@ impl ModelPage {
             }),
             events,
         });
-        self.notice = None;
+        self.notices[index] = None;
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let result = model_store::install(&dir, CATALOG[index], update, &cancel, |progress| {
@@ -99,7 +102,7 @@ impl ModelPage {
             download: None,
             events,
         });
-        self.notice = None;
+        self.notices[index] = None;
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let result = model_store::remove(&dir, CATALOG[index])
@@ -148,7 +151,7 @@ impl ModelPage {
         {
             checks[index] = Ok(*status);
         }
-        self.notice = Some((index, result));
+        self.notices[index] = Some(result);
         self.job = None;
     }
 
@@ -156,7 +159,7 @@ impl ModelPage {
         let dir = match model_store::directory() {
             Ok(dir) => dir,
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+                error_notice(ui, &format!("Couldn’t open the model folder. {error}"));
                 return;
             }
         };
@@ -320,7 +323,15 @@ impl ModelPage {
                 &format!("Installed · Local version · Update size {size}"),
             ),
             (Some(Ok(Status::Local)), None) => help(ui, "Installed · Local file"),
-            (Some(Ok(Status::Current)), _) => help(ui, "Installed · Verified"),
+            (Some(Ok(Status::Current)), _) => {
+                let palette = Palette::for_theme(ui.ctx().theme());
+                ui.label(
+                    egui::RichText::new("✓ Downloaded")
+                        .small()
+                        .color(palette.success),
+                )
+                .on_hover_text("Verified against the model’s published checksum.");
+            }
             (Some(Ok(Status::BrokenLink)), _) => {
                 help(
                     ui,
@@ -328,24 +339,33 @@ impl ModelPage {
                 );
             }
             (Some(Err(error)), _) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                error_notice(ui, error);
             }
             (None, _) => (),
         }
         if let (Some(download), Some(file), Some(size)) = (download, model.download, size) {
-            match download.progress {
-                Progress::Bytes(bytes) if bytes > 0 => {
-                    let percent = bytes as f32 / file.bytes as f32;
-                    ui.add(
-                        egui::ProgressBar::new(percent)
-                            .text(format!("Downloading · {} of {size}", readable_size(bytes))),
-                    );
+            let (fraction, label) = match download.progress {
+                Progress::Bytes(0) => (0.0, "Connecting…".to_owned()),
+                Progress::Bytes(bytes) => {
+                    let percent = bytes.saturating_mul(100) / file.bytes;
+                    (
+                        bytes as f32 / file.bytes as f32,
+                        format!(
+                            "Downloading {percent}% · {} of {size}",
+                            readable_size(bytes)
+                        ),
+                    )
                 }
-                Progress::Bytes(_) => help(ui, "Connecting to the model host…"),
-                Progress::Verifying => help(ui, "Verifying the download…"),
-            }
+                Progress::Verifying => (1.0, "Verifying download…".to_owned()),
+            };
+            help(ui, &label);
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_height(8.0)
+                    .fill(Palette::for_theme(ui.ctx().theme()).accent),
+            );
         }
-        if let Some((_, result)) = self.notice.as_ref().filter(|(model, _)| *model == index) {
+        if let Some(result) = &self.notices[index] {
             match result {
                 Ok(Status::Missing) => help(
                     ui,
@@ -354,7 +374,7 @@ impl ModelPage {
                 Ok(_) => help(ui, "Restart dictation to use the new file."),
                 Err(error) if error == "Download cancelled" => help(ui, error),
                 Err(error) => {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    error_notice(ui, error);
                 }
             }
         }

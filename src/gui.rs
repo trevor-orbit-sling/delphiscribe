@@ -41,9 +41,9 @@ mod shortcut;
 mod snippet_section;
 mod title_bar;
 use components::{
-    CONTENT_WIDTH, caption, card, divider, empty_state, field, field_borders, group, group_header,
-    heavy, help, page_header, primary, quiet_label, row_warning, section, segmented, select_button,
-    selection_label, semibold, setting_toggle, stacks, toggle_row,
+    CONTENT_WIDTH, caption, card, divider, empty_state, error_notice, field, field_borders, group,
+    group_header, heavy, help, page_header, primary, quiet_label, row_warning, section, segmented,
+    select_button, selection_label, semibold, setting_toggle, stacks, toggle_row,
 };
 use history_page::HistoryPage;
 use model_page::ModelPage;
@@ -833,15 +833,18 @@ impl Preferences {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.set_min_height(ROW_HEIGHT);
                         let Some(message) = &message else { return };
-                        let color = if error { palette.error } else { palette.quiet };
-                        if pending && !error {
+                        if error {
+                            error_notice(ui, message);
+                            return;
+                        }
+                        if pending {
                             let (dot, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                             ui.painter()
                                 .circle_filled(dot.center(), 3.5, palette.accent);
                         }
                         ui.add(
-                            egui::Label::new(RichText::new(message).small().color(color))
+                            egui::Label::new(RichText::new(message).small().color(palette.quiet))
                                 .truncate(),
                         )
                         .on_hover_text(message);
@@ -1023,7 +1026,7 @@ impl Preferences {
             }
         };
         let note = if detected.is_some() {
-            format!("Detected: free on this computer. {note}")
+            format!("Chosen automatically. {note}")
         } else {
             note.to_owned()
         };
@@ -2366,6 +2369,7 @@ struct Palette {
     accent: Color32,
     accent_text: Color32,
     accent_surface: Color32,
+    success: Color32,
     error: Color32,
     /// The mark beside a warning, and its text, which meets contrast on the surface.
     warning: Color32,
@@ -2386,6 +2390,7 @@ impl Palette {
                 accent: Color32::from_rgb(128, 222, 207),
                 accent_text: Color32::from_rgb(20, 45, 56),
                 accent_surface: Color32::from_rgb(36, 80, 90),
+                success: Color32::from_rgb(132, 219, 162),
                 error: Color32::from_rgb(255, 171, 152),
                 warning: Color32::from_rgb(244, 185, 66),
                 warning_text: Color32::from_rgb(250, 214, 140),
@@ -2401,6 +2406,7 @@ impl Palette {
                 accent: Color32::from_rgb(0, 107, 104),
                 accent_text: Color32::WHITE,
                 accent_surface: Color32::from_rgb(220, 239, 233),
+                success: Color32::from_rgb(30, 111, 63),
                 error: Color32::from_rgb(153, 55, 41),
                 warning: Color32::from_rgb(214, 144, 0),
                 warning_text: Color32::from_rgb(122, 75, 0),

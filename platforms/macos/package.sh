@@ -57,6 +57,7 @@ install -m 0644 "$repo/assets/README.md" "$contents/Resources/Notices/cabin-call
 install -m 0644 "$repo/assets/cabin-call-start.wav" "$repo/assets/cabin-call-stop.wav" "$contents/Resources/"
 install -m 0644 "$repo/assets/brand/delphiscribe-status.png" "$contents/Resources/"
 install -m 0644 "$here/Info.plist" "$contents/Info.plist"
+install -m 0644 "$repo/platforms/live-english.json" "$contents/Resources/"
 
 xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O \
     -target "$arch-apple-macos13.0" \
@@ -82,7 +83,8 @@ for size in 16 32 128 256 512; do
     sips -z "$retina" "$retina" "$repo/assets/brand/delphiscribe.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$contents/Resources/DelphiScribe.icns"
-install -m 0644 "$here/README.md" "$contents/Resources/Getting Started.md"
+install -m 0644 "$repo/docs/macos.html" "$contents/Resources/Getting Started.html"
+install -m 0644 "$repo/docs/desktop.css" "$contents/Resources/"
 
 # Ad-hoc signatures support local testing. Distributable signing and notarization
 # can be applied by a release owner without putting secrets in this repository.

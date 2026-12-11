@@ -7,7 +7,12 @@ namespace DelphiScribe;
 
 internal sealed class DictationApp : ApplicationContext
 {
-    private const string ModelName = "parakeet-unified-en-0.6b-Q4_K_M.gguf";
+    private readonly LiveModel _model = LiveModel.Bundled();
+    private SettingsWindow _settings = null!;
+    private CancellationTokenSource? _modelJob;
+    private string? _activeModel;
+    private bool _canCancelDownload;
+    private string ManagedModel => Path.Combine(_data, "models", "verified", _model.Filename);
     private readonly string _data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DelphiScribe");
     private readonly Control _dispatcher = new();
     private readonly WaveCapture _microphone = new();
@@ -55,10 +60,9 @@ internal sealed class DictationApp : ApplicationContext
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             Status(error.Message, notify: true);
-            return;
         }
 
-        StartEngine();
+        _dispatcher.BeginInvoke(() => InitializeModel());
     }
 
     private ContextMenuStrip BuildMenu()
@@ -66,6 +70,7 @@ internal sealed class DictationApp : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Items.Add(_status);
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Settings…", null, (_, _) => OpenSettings());
         menu.Items.Add("Choose local model…", null, (_, _) => ChooseModel());
         menu.Items.Add("Restart local engine", null, (_, _) => StartEngine());
         _copy.Click += (_, _) => CopyTranscript();
@@ -98,17 +103,114 @@ internal sealed class DictationApp : ApplicationContext
             SavePreferences();
         };
         menu.Items.Add(sounds);
-        string guide = Path.Combine(AppContext.BaseDirectory, "Settings.html");
+        string guide = Path.Combine(AppContext.BaseDirectory, "Getting Started.html");
         if (File.Exists(guide))
-            menu.Items.Add("Open settings guide", null, (_, _) => OpenGuide(guide));
+            menu.Items.Add("Getting started", null, (_, _) => OpenGuide(guide));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit DelphiScribe", null, (_, _) => ExitThread());
+        _settings = new SettingsWindow(ModelAction, ChooseModel,
+            color => appearance.DropDownItems.OfType<ToolStripMenuItem>().First(item => item.Text == color.ToString()).PerformClick(),
+            particles.PerformClick, sounds.PerformClick);
+        _settings.ShowModel("Checking installed model…", null, null, true, false);
         return menu;
+    }
+
+    private void OpenSettings()
+    {
+        RefreshPreferences();
+        _settings.Show();
+        if (_settings.WindowState == FormWindowState.Minimized) _settings.WindowState = FormWindowState.Normal;
+        _settings.Activate();
+    }
+
+    private void RefreshPreferences() =>
+        _settings.ShowPreferences(_preferences.Color, _preferences.Particles, _preferences.Chimes, _status.Text ?? "");
+
+    private async void InitializeModel()
+    {
+        string legacy = Path.Combine(_data, "models", _model.Filename);
+        string? local = _preferences.ModelPath ?? (File.Exists(ManagedModel) ? null : legacy);
+        if (local != null && File.Exists(local) && !string.Equals(local, ManagedModel, StringComparison.OrdinalIgnoreCase))
+        {
+            UseModel(local, verified: false);
+            return;
+        }
+        if (File.Exists(ManagedModel))
+        {
+            using var job = new CancellationTokenSource();
+            _modelJob = job;
+            try
+            {
+                bool valid = await _model.VerifyAsync(ManagedModel, job.Token);
+                if (_quitting) return;
+                if (valid) { UseModel(ManagedModel, verified: true); return; }
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            finally { _modelJob = null; }
+            _settings.ShowModel("Model verification failed. Download a fresh copy.", "Retry download", null, false, false);
+            Status("Model needs attention in Settings");
+            OpenSettings();
+            return;
+        }
+        _settings.ShowModel("Download Live English to start dictating offline.", "Download", null, false, false);
+        Status("Set up Live English in Settings");
+        OpenSettings();
+        if (!_preferences.AttemptedDownload)
+            ModelAction();
+    }
+
+    private async void ModelAction()
+    {
+        if (_modelJob != null)
+        {
+            if (_canCancelDownload) _modelJob.Cancel();
+            return;
+        }
+        if (_session != null) return;
+        _preferences = _preferences with { AttemptedDownload = true };
+        SavePreferences();
+        using var job = new CancellationTokenSource();
+        _modelJob = job;
+        _canCancelDownload = true;
+        _settings.ShowModel("Connecting…", "Cancel", 0, true, false);
+        try
+        {
+            var progress = new Progress<int>(percent =>
+            {
+                if (_modelJob != job || _quitting || job.IsCancellationRequested) return;
+                string text = percent == 100 ? "Verifying download…" : $"Downloading · {percent}% of 477 MB";
+                _settings.ShowModel(text, "Cancel", percent, true, false);
+            });
+            await _model.InstallAsync(ManagedModel, progress, job.Token);
+            if (_quitting) return;
+            _preferences = _preferences with { ModelPath = null };
+            SavePreferences();
+            UseModel(ManagedModel, verified: true);
+        }
+        catch (Exception error) when (error is OperationCanceledException or System.Net.Http.HttpRequestException
+            or IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            if (_quitting) return;
+            string message = job.IsCancellationRequested ? "Download cancelled." :
+                error is InvalidDataException ? "Model verification failed. Download the model again." :
+                "Download failed. Check your connection and free space, then try again.";
+            _settings.ShowModel(message, "Retry download", null, false, false);
+            Status(message);
+        }
+        finally { _modelJob = null; _canCancelDownload = false; }
+    }
+
+    private void UseModel(string path, bool verified)
+    {
+        _activeModel = path;
+        _settings.ShowModel(verified ? "✓ Downloaded" : $"Local file · {Path.GetFileName(path)}", null, null, false, verified);
+        StartEngine();
     }
 
     private void ChooseModel()
     {
-        if (_session is not null)
+        if (_session is not null || _modelJob is not null)
             return;
         using var dialog = new OpenFileDialog
         {
@@ -122,7 +224,8 @@ internal sealed class DictationApp : ApplicationContext
 
         _preferences = _preferences with { ModelPath = dialog.FileName };
         SavePreferences();
-        StartEngine();
+        if (string.Equals(dialog.FileName, ManagedModel, StringComparison.OrdinalIgnoreCase)) InitializeModel();
+        else UseModel(dialog.FileName, verified: false);
     }
 
     private void StartEngine()
@@ -133,10 +236,10 @@ internal sealed class DictationApp : ApplicationContext
         _ready = false;
         _engine?.Dispose();
         _engine = null;
-        string model = _preferences.ModelPath ?? Path.Combine(_data, "models", ModelName);
+        string? model = _activeModel;
         if (!File.Exists(model))
         {
-            Status("Choose a local model from the notification area.", notify: true);
+            Status("Open Settings to set up your speech model.", notify: true);
             return;
         }
 
@@ -381,13 +484,14 @@ internal sealed class DictationApp : ApplicationContext
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            Status("Open Settings.html from the DelphiScribe folder.", notify: true);
+            Status("Open Getting Started.html from the DelphiScribe folder.", notify: true);
         }
     }
 
     private void Status(string text, bool notify = false)
     {
         _status.Text = text;
+        RefreshPreferences();
         string tip = $"DelphiScribe · {text}";
         _tray.Text = tip.Length > 63 ? tip[..60] + "…" : tip;
         if (notify)
@@ -419,6 +523,7 @@ internal sealed class DictationApp : ApplicationContext
 
     private void SavePreferences()
     {
+        RefreshPreferences();
         string destination = Path.Combine(_data, "settings.json");
         string temporary = Path.Combine(_data, "settings." + Guid.NewGuid().ToString("N") + ".tmp");
         try
@@ -444,6 +549,8 @@ internal sealed class DictationApp : ApplicationContext
         {
             _quitting = true;
             _session = null;
+            _modelJob?.Cancel();
+            _settings.Dispose();
             _timeout.Dispose();
             _shortcut?.Dispose();
             _microphone.Dispose();
@@ -457,7 +564,7 @@ internal sealed class DictationApp : ApplicationContext
         base.Dispose(disposing);
     }
 
-    private sealed record Preferences(string? ModelPath, OverlayColor Color, bool Particles, bool Chimes);
+    private sealed record Preferences(string? ModelPath, OverlayColor Color, bool Particles, bool Chimes, bool AttemptedDownload = false);
 
     private sealed class Dictation(uint id, FocusTarget target)
     {

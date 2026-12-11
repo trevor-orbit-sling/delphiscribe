@@ -5,19 +5,18 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
+import time
 import urllib.request
 import wave
 
-MODEL_FILE = "parakeet-unified-en-0.6b-Q4_K_M.gguf"
-MODEL_URL = (
-    "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/"
-    f"resolve/843b1b1/{MODEL_FILE}"
-)
-MODEL_SHA = "a8bf3de2b393bd14ead5a858c3748d5e3b07a20fdeabdd3b498fba4f463fa929"
+LIVE = json.loads(Path(__file__).with_name("live-english.json").read_text())
+MODEL_FILE, MODEL_URL, MODEL_SHA = LIVE["filename"], LIVE["url"], LIVE["sha256"]
 WAV_URL = "https://raw.githubusercontent.com/handy-computer/transcribe.cpp/v0.5.2/samples/jfk.wav"
 WAV_SHA = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
 
@@ -89,17 +88,53 @@ def verify(output: str) -> tuple[int, str]:
     return live_events, transcript
 
 
+def install_with_app(app: Path) -> Path:
+    """On a fresh native runner, exercise the actual packaged first-launch installer."""
+    if sys.platform == "win32":
+        data = Path(os.environ["LOCALAPPDATA"]) / "DelphiScribe"
+    elif sys.platform == "darwin":
+        data = Path.home() / "Library/Application Support/DelphiScribe"
+    else:
+        raise RuntimeError("Expected a Windows or Mac app.")
+    if data.exists():
+        raise RuntimeError(f"First-launch check requires a fresh app data folder: {data}")
+    destination = data / "models" / "verified" / MODEL_FILE
+    process = subprocess.Popen([str(app.resolve())])
+    try:
+        deadline = time.monotonic() + 300
+        while not destination.is_file():
+            if process.poll() is not None:
+                raise RuntimeError(f"App exited during setup: {process.returncode}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("The app did not automatically install Live English in five minutes.")
+            time.sleep(1)
+        if destination.stat().st_size != LIVE["bytes"]:
+            raise RuntimeError("Settings published an incomplete model file.")
+        print("First launch installed Live English.", flush=True)
+    finally:
+        if process.poll() is None:
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], check=False)
+            else:
+                process.terminate()
+            process.wait(timeout=15)
+    return destination
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
     parser.add_argument("runtime", type=Path)
-    parser.add_argument("--model", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--model", type=Path)
+    source.add_argument("--install-with-app", type=Path)
     parser.add_argument("--wav", type=Path)
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as scratch:
         temporary = Path(scratch)
-        model = obtain(args.model or temporary / MODEL_FILE, MODEL_URL, MODEL_SHA, args.model is None)
+        selected = install_with_app(args.install_with_app) if args.install_with_app else args.model
+        model = obtain(selected or temporary / MODEL_FILE, MODEL_URL, MODEL_SHA, selected is None)
         wav = obtain(args.wav or temporary / "jfk.wav", WAV_URL, WAV_SHA, args.wav is None)
         result = subprocess.run(
             [args.engine.resolve(), "--runtime", args.runtime.resolve(), "--model", model.resolve()],

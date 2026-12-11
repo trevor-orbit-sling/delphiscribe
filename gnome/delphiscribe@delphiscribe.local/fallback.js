@@ -14,8 +14,6 @@ export const MESSAGES = {
     unreadable: 'Can’t read this field. Select the text and try again.',
     nothing: 'Nothing to edit. Select text or dictate first.',
     noSelection: 'Can’t read the selection here. Try selecting it again.',
-    notReplaced: 'Not replaced. Copy it from the notification.',
-    notInserted: 'Not inserted. Copy it from the notification.',
 };
 
 /**

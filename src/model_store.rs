@@ -301,7 +301,7 @@ pub async fn install(
         if let Some(status) = child.try_wait()? {
             ensure!(
                 status.success(),
-                "Download failed. Check your connection and free disk space"
+                "Model download failed. Check your connection and free space, then try again."
             );
             break;
         }
@@ -324,7 +324,7 @@ fn verify_and_install(
     ensure!(
         staged.as_file().metadata()?.len() == download.bytes
             && checksum(staged.path())? == download.sha256,
-        "Model verification failed. Try downloading it again"
+        "Model verification failed. Download the model again."
     );
     ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
     staged.as_file().sync_all()?;

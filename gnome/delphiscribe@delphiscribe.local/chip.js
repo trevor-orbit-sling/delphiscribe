@@ -13,7 +13,7 @@ import {
 const TONES = {
     ok: 'background-color: rgba(16, 35, 45, 0.94); color: #f2f4ee; border: 1px solid rgba(128, 222, 207, 0.55);',
     edit: 'background-color: rgba(43, 30, 8, 0.95); color: #ffe7b8; border: 1px solid rgba(244, 185, 66, 0.85);',
-    error: 'background-color: rgba(54, 20, 16, 0.95); color: #ffd9cf; border: 1px solid rgba(255, 171, 152, 0.75);',
+    error: 'background-color: #10232d; color: #f2f4ee; border: 1px solid #c78272; box-shadow: 0 0 6px 1px rgba(187, 102, 84, 0.24);',
 };
 const CHIP_STYLE = 'border-radius: 14px; padding: 6px 14px; font-size: 12.5px; font-weight: 600;';
 const PANEL_STYLE = 'background-color: rgba(16, 35, 45, 0.97); color: #f2f4ee; border-radius: 14px; ' +
@@ -47,19 +47,40 @@ function monitorFor(window) {
     return index < 0 ? null : global.display.get_monitor_geometry(index);
 }
 
-/** A small rounded label near the caret or the bottom of a window. Never takes pointer input. */
+/** Window feedback. Only recovery messages offer interactive controls. */
 export class Chip {
-    constructor() {
-        this._label = new St.Label({
-            name: 'delphiscribe-chip', reactive: false, can_focus: false, visible: false,
-            style: CHIP_STYLE + TONES.ok,
+    constructor({recovery = false} = {}) {
+        this._box = new St.BoxLayout({
+            name: 'delphiscribe-chip', visible: false, style: CHIP_STYLE + TONES.ok,
         });
-        // Wrap rather than cut a message off; the copy is short enough for two lines.
+        this._label = new St.Label({x_expand: true, y_align: Clutter.ActorAlign.CENTER});
         this._label.clutter_text.set_single_line_mode(false);
         this._label.clutter_text.line_wrap = true;
         this._label.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         this._label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-        Main.layoutManager.addChrome(this._label, {trackFullscreen: false});
+        this._box.add_child(this._label);
+        if (recovery) {
+            this._copy = new St.Button({label: 'Copy', style_class: 'button', can_focus: true});
+            this._close = new St.Button({
+                label: '×', accessible_name: 'Dismiss', style_class: 'button', can_focus: true,
+            });
+            for (const control of [this._copy, this._close]) {
+                control.style = 'padding: 4px 9px; margin-left: 6px;';
+                this._box.add_child(control);
+            }
+            this._copy.connect('clicked', () => {
+                if (this._onCopy?.()) {
+                    this.show(this._window, '✓ Copied', {nearCaret: false});
+                } else {
+                    this._label.text = 'Couldn’t copy. Try again.';
+                    this._layout();
+                }
+            });
+            this._close.connect('clicked', () => this.hide());
+            Main.ctrlAltTabManager.addGroup(this._box, 'DelphiScribe', 'edit-copy-symbolic',
+                {proxy: this._copy});
+        }
+        Main.layoutManager.addChrome(this._box, {trackFullscreen: false});
         this._timer = 0;
         this._window = null;
         this._windowSignals = [];
@@ -69,18 +90,25 @@ export class Chip {
      * Show `text` for `window`. `tone` is ok, edit or error. A chip with
      * `persistent` stays until replaced or hidden; others fade on their own.
      */
-    show(window, text, {tone = 'ok', persistent = false, nearCaret = true} = {}) {
+    show(window, text, {tone = 'ok', persistent = false, nearCaret = true, onCopy = null, onUnavailable = null} = {}) {
         if (!window || !text)
             return;
         this._clearTimer();
         this._watch(window);
-        this._label.remove_all_transitions();
-        this._label.style = CHIP_STYLE + (TONES[tone] ?? TONES.ok);
-        this._label.text = text;
+        this._onCopy = onCopy;
+        this._onUnavailable = onUnavailable;
+        if (this._copy)
+            this._copy.visible = this._close.visible = Boolean(onCopy);
+        this._box.remove_all_transitions();
+        this._box.style = CHIP_STYLE + (TONES[tone] ?? TONES.ok);
+        if (onCopy)
+            this._label.clutter_text.set_markup(`${escapeMarkup(text)}\n<small>Your text is ready to copy.</small>`);
+        else
+            this._label.text = text;
         this._nearCaret = nearCaret;
+        this._box.opacity = 255;
+        this._box.show();
         this._layout();
-        this._label.opacity = 255;
-        this._label.show();
         if (!persistent) {
             const duration = tone === 'error' ? ERROR_CHIP_MS : CHIP_MS;
             this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, duration, () => {
@@ -91,16 +119,24 @@ export class Chip {
         }
     }
 
+    unavailable() {
+        const fallback = this._onUnavailable;
+        this.hide();
+        fallback?.();
+    }
+
     hide() {
+        this._onCopy = null;
+        this._onUnavailable = null;
         this._clearTimer();
-        this._label.remove_all_transitions();
-        this._label.hide();
+        this._box.remove_all_transitions();
+        this._box.hide();
         this._unwatch();
     }
 
     destroy() {
         this.hide();
-        this._label.destroy();
+        this._box.destroy();
     }
 
     _fade() {
@@ -108,7 +144,7 @@ export class Chip {
             this.hide();
             return;
         }
-        this._label.ease({
+        this._box.ease({
             opacity: 0,
             duration: 400,
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -131,7 +167,7 @@ export class Chip {
         this._windowSignals = [
             window.connect('position-changed', () => this._layout()),
             window.connect('size-changed', () => this._layout()),
-            window.connect('unmanaged', () => this.hide()),
+            window.connect('unmanaged', () => this.unavailable()),
         ];
     }
 
@@ -146,15 +182,16 @@ export class Chip {
         if (!this._window)
             return;
         const frame = this._window.get_frame_rect();
-        const [, naturalWidth] = this._label.get_preferred_width(-1);
+        this._box.set_size(-1, -1);
+        const [, naturalWidth] = this._box.get_preferred_width(-1);
         const width = Math.min(naturalWidth, 440, Math.max(160, frame.width - 40));
-        const [, height] = this._label.get_preferred_height(width);
-        this._label.set_size(width, height);
+        const [, height] = this._box.get_preferred_height(width);
+        this._box.set_size(width, height);
         const {x, y} = chipPlacement({
             frame, caret: this._nearCaret ? caretRect() : null, size: {width, height},
             monitor: monitorFor(this._window),
         });
-        this._label.set_position(x, y);
+        this._box.set_position(x, y);
     }
 }
 
@@ -269,14 +306,6 @@ export class Preview {
         this._layout();
     }
 
-    busy(text) {
-        this._status.style = 'font-size: 12px; color: #b2c7cb;';
-        this._status.text = text;
-        this._status.visible = Boolean(text);
-        this._replace.reactive = !text;
-        this._layout();
-    }
-
     close() {
         if (this._closed)
             return;
@@ -300,8 +329,8 @@ export class Preview {
     _act(action) {
         if (this._closed)
             return;
-        if (action === 'replace' && (this._copyOnly || !this._replace.reactive))
-            action = this._copyOnly ? 'copy' : null;
+        if (action === 'replace' && this._copyOnly)
+            action = 'copy';
         if (action)
             this._onAction(action);
     }

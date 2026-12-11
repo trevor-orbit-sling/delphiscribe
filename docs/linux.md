@@ -38,13 +38,15 @@ For a new adapter, test holding and releasing the shortcut, moving the original 
 
 ## Wearable dictation button
 
-Pair the wearable in GNOME Bluetooth settings as a Bluetooth Low Energy keyboard using HID over GATT. A USB receiver also works when it presents the button as a keyboard. Set **Peripheral shortcut** under **DelphiScribe → Settings → General** to reserve a separate start/stop key for the button. Focus the window where you want the text to go. [Bluetooth HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile-hogp/)
+Pair the wearable in GNOME Bluetooth settings as a Bluetooth Low Energy keyboard using HID over GATT. A USB receiver also works when it presents the button as a keyboard. In **Settings → General**, choose a **Dictation key** that matches the key the button sends. Save and restart dictation. Select the receiving text field before using the button. [Bluetooth HID over GATT](https://www.bluetooth.com/specifications/specs/hid-over-gatt-profile-hogp/)
 
 | Control | Example GNOME binding | Firmware behavior |
 | --- | --- | --- |
-| Hold to talk | Pause (`0x48`) | Send key down when pressed and key up when released. |
-| Start/stop | Scroll Lock (`0x47`) | Send one key down and key up per tap. The first tap starts recording and the next tap finishes it. |
-| Peripheral | F9 (`0x42`) | Send one key down and key up per tap. This starts or stops the same recording as the regular start/stop shortcut. |
+| Dictation | Pause (`0x48`) | Send key down on press and key up on release. Hold to dictate until release, or tap to start and tap again to finish. |
+| Voice editing | Scroll Lock (`0x47`) | Use the same press and release events. Tap or hold the edit key, say what to change, then review the rewrite. |
+| Previously configured peripheral | F9 (`0x42`) | Send one press and release per tap to start or stop dictation. The peripheral row appears when a binding was previously saved. |
+
+First-run edit key detection on GNOME tries Scroll Lock, then Pause, then available function keys. Settings shows the key selected for your keyboard. If the wearable should toggle ordinary dictation with Scroll Lock, assign another edit key first and choose Scroll Lock as the dictation key.
 
 The usage IDs are on HID page `0x07` (Keyboard/Keypad). [USB HID Usage Tables](https://www.usb.org/document-library/hid-usage-tables-17)
 

@@ -6,7 +6,7 @@ DelphiScribe is a menu bar app for macOS 13 or later. It runs an English transcr
 
 1. Open the app and click the DelphiScribe delta in the menu bar.
 2. Choose **Set Up Permissions**. In System Settings, allow DelphiScribe in **Accessibility**, **Input Monitoring**, and **Microphone**. Reopen the app if macOS asks you to.
-3. Download the [Parakeet Unified English GGUF model](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf). Select its `parakeet-unified-en-0.6b-Q4_K_M.gguf` file with **Choose Local Model**, or place that filename in `~/Library/Application Support/DelphiScribe/models/` and choose **Reload Engine**. The [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) applies to the model.
+3. Settings opens on first launch and downloads the 477 MB Live English model. After verification, the model loads automatically. Reopen **Settings…** from the menu bar to retry a download, choose an existing GGUF file or change the recording appearance and sounds. The [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/) applies to the model.
 
 The menu shows when the local model is ready. Choose a **Recording Color** and turn **Particles** or **Cabin Call Chimes** on or off from the same menu. The outline tracks the window as it moves. Reduce Motion leaves a steady outline.
 
@@ -32,6 +32,6 @@ Build or obtain the matching `delphiscribe-engine` companion and extract the pin
 platforms/macos/package.sh path/to/delphiscribe-engine path/to/runtime path/to/output
 ```
 
-The directory receives the app, a zip archive and its SHA-256 checksum. The app has an ad-hoc signature for testing. For external distribution, sign and notarize the app with a release owner's Apple Developer credentials. The archive bundles the native inference libraries and chimes. Set up separate local model weights after installation.
+The directory receives the app, a zip archive and its SHA-256 checksum. The app has an ad-hoc signature for testing. For external distribution, sign and notarize the app with a release owner's Apple Developer credentials. The archive bundles the native inference libraries and chimes. The app installs the speech model on first launch.
 
 For development, `DELPHISCRIBE_ENGINE`, `DELPHISCRIBE_RUNTIME`, and `DELPHISCRIBE_LIVE_MODEL` override the helper, local runtime and model paths when launching the app executable from a shell.

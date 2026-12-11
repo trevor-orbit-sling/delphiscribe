@@ -57,6 +57,7 @@ install -m 0644 "$repo/assets/README.md" "$contents/Resources/Notices/cabin-call
 install -m 0644 "$repo/assets/cabin-call-start.wav" "$repo/assets/cabin-call-stop.wav" "$contents/Resources/"
 install -m 0644 "$repo/assets/brand/delphiscribe-status.png" "$contents/Resources/"
 install -m 0644 "$here/Info.plist" "$contents/Info.plist"
+install -m 0644 "$repo/platforms/live-english.json" "$contents/Resources/"
 
 xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O \
     -target "$arch-apple-macos13.0" \

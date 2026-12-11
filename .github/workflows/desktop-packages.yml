@@ -40,7 +40,7 @@ jobs:
         run: |
           app="$GITHUB_WORKSPACE/target/packages/DelphiScribe.app/Contents"
           "$app/MacOS/delphiscribe-engine" --runtime "$app/Frameworks" --probe-runtime
-          python3 platforms/smoke-engine.py "$app/MacOS/delphiscribe-engine" "$app/Frameworks"
+          python3 platforms/smoke-engine.py "$app/MacOS/delphiscribe-engine" "$app/Frameworks" --install-with-app "$app/MacOS/DelphiScribe"
           codesign --verify --deep --strict "${app%/Contents}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -92,7 +92,7 @@ jobs:
           $runtime = Join-Path (Split-Path -Parent $engine) 'runtime'
           & $engine --runtime $runtime --probe-runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python platforms/smoke-engine.py $engine $runtime
+          python platforms/smoke-engine.py $engine $runtime --install-with-app (Join-Path (Split-Path -Parent $engine) 'DelphiScribe.exe')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: DelphiScribe-windows-x64

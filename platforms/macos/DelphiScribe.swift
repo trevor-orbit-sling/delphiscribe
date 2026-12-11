@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import AVFoundation
 import ApplicationServices
 import Darwin
@@ -47,9 +48,14 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var particlesItem: NSMenuItem!
     private var raw = ""
     private var chime: NSSound?
-    private var color = RimColor(rawValue: UserDefaults.standard.string(forKey: "rimColor") ?? "") ?? .ice
-    private var particles = UserDefaults.standard.bool(forKey: "particles")
-    private var sounds = !UserDefaults.standard.bool(forKey: "muteChimes")
+    private let models = ModelSettings()
+    private var settingsWindow: NSWindow?
+    private var activeModel: URL?
+    private var chimesItem: NSMenuItem!
+    private var statusText: String {
+        get { status.title }
+        set { status.title = newValue; models.engineStatus = newValue }
+    }
     private var verboseDiagnostics = UserDefaults.standard.bool(forKey: "verboseDiagnostics")
     private var microphoneChanges: NSObjectProtocol?
     private var applicationChanges: NSObjectProtocol?
@@ -88,10 +94,24 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.finish() }
         }
-        reload()
+        models.ready = { [weak self] model in
+            self?.activeModel = model
+            self?.reload()
+        }
+        models.needsRepair = { [weak self] in
+            self?.statusText = "Check the speech model in Settings"
+            self?.openSettings()
+        }
+        let path = ProcessInfo.processInfo.environment["DELPHISCRIBE_LIVE_MODEL"] ?? UserDefaults.standard.string(forKey: "model")
+        models.prepare(selected: path.map { URL(fileURLWithPath: $0) }) {
+            statusText = "Set up Live English in Settings"
+            openSettings()
+            if !UserDefaults.standard.bool(forKey: "modelDownloadAttempted") { models.install() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        models.cancel()
         microphone?.stop()
         endSession()
         shortcut.detach()
@@ -103,8 +123,9 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     func menuWillOpen(_ menu: NSMenu) {
         copy.isEnabled = !raw.isEmpty
-        for item in palette.items { item.state = item.title == color.rawValue ? .on : .off }
-        particlesItem.state = particles ? .on : .off
+        for item in palette.items { item.state = item.title == models.color.rawValue ? .on : .off }
+        particlesItem.state = models.particles ? .on : .off
+        chimesItem.state = models.sounds ? .on : .off
         attachShortcutIfAllowed()
     }
 
@@ -123,6 +144,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         status = NSMenuItem(title: "Starting DelphiScribe", action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
+        menu.addItem(item("Settings…", #selector(openSettings), key: ","))
         menu.addItem(item("Set Up Permissions…", #selector(requestPermissions)))
         menu.addItem(item("Choose Local Model…", #selector(chooseModel)))
         menu.addItem(item("Reload Engine", #selector(reload)))
@@ -139,9 +161,9 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(colors)
         particlesItem = item("Particles", #selector(toggleParticles(_:)))
         menu.addItem(particlesItem)
-        let chimes = item("Cabin Call Chimes", #selector(toggleChimes(_:)))
-        chimes.state = sounds ? .on : .off
-        menu.addItem(chimes)
+        chimesItem = item("Cabin Call Chimes", #selector(toggleChimes(_:)))
+        chimesItem.state = models.sounds ? .on : .off
+        menu.addItem(chimesItem)
         copy = item("Copy Last Dictation", #selector(copyLast))
         copy.isEnabled = false
         menu.addItem(copy)
@@ -154,6 +176,20 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         return item
+    }
+
+    @objc private func openSettings() {
+        if settingsWindow == nil {
+            let view = SettingsView(model: models, choose: { [weak self] in self?.chooseModel() },
+                                    permissions: { [weak self] in self?.requestPermissions() })
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "DelphiScribe Settings"
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func requestPermissions() {
@@ -174,7 +210,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func chooseModel() {
-        guard session == nil else { return }
+        guard session == nil, !models.busy else { return }
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
         picker.allowsMultipleSelection = false
@@ -183,7 +219,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         NSApp.activate(ignoringOtherApps: true)
         if picker.runModal() == .OK, let selected = picker.url {
             UserDefaults.standard.set(selected.path, forKey: "model")
-            reload()
+            models.prepare(selected: selected) { openSettings() }
         }
     }
 
@@ -196,14 +232,8 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         engine = nil
         let files = FileManager.default
         let env = ProcessInfo.processInfo.environment
-        let modelName = "parakeet-unified-en-0.6b-Q4_K_M.gguf"
-        let defaultModel = files.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/DelphiScribe/models/\(modelName)")
-        let model = (env["DELPHISCRIBE_LIVE_MODEL"] ?? UserDefaults.standard.string(forKey: "model"))
-            .map { URL(fileURLWithPath: $0) } ?? defaultModel
-        guard files.isReadableFile(atPath: model.path) else {
-            diagnose("event=engine_unavailable reason=model_unreadable")
-            status.title = "Choose a local speech model"
+        guard let model = activeModel, files.isReadableFile(atPath: model.path) else {
+            statusText = "Set up Live English in Settings"
             return
         }
         let executable = env["DELPHISCRIBE_ENGINE"].map { URL(fileURLWithPath: $0) }
@@ -212,10 +242,10 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             ?? Bundle.main.privateFrameworksURL
         guard let executable, let runtime, files.isExecutableFile(atPath: executable.path) else {
             diagnose("event=engine_unavailable reason=decoder_missing")
-            status.title = "The local decoder is missing"
+            statusText = "The local decoder is missing"
             return
         }
-        status.title = "Loading local speech model"
+        statusText = "Loading local speech model"
         diagnose("event=engine_start")
         let stderrReport: (@Sendable (EngineStderrEvent) -> Void)?
         if verboseDiagnostics {
@@ -246,7 +276,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         } catch {
             diagnose("event=engine_unavailable reason=launch_failed code=\((error as NSError).code)")
-            status.title = "The local decoder could not start"
+            statusText = "The local decoder could not start"
         }
     }
 
@@ -254,23 +284,23 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard ready else { return }
         if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() ||
             AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
-            status.title = "Set up recording permissions"
+            statusText = "Set up recording permissions"
         } else if !shortcut.attach() {
-            status.title = "Could not register F8"
+            statusText = "Could not register F8"
         } else {
-            status.title = "Hold F8 to dictate"
+            statusText = "Hold F8 to dictate"
         }
     }
 
     private func start() {
         guard session == nil, ready, let engine else {
-            if ready { status.title = "Focus an accessible text field first" }
+            if ready { statusText = "Focus an accessible text field first" }
             return
         }
         let id = nextID
         nextID = nextID == Int(UInt32.max) ? 1 : nextID + 1
         guard let target = DictationTarget(report: reporter(for: id)) else {
-            status.title = "Focus an accessible text field first"
+            statusText = "Focus an accessible text field first"
             return
         }
         session = Session(id: id, target: target)
@@ -289,10 +319,10 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             diagnose("event=capture_failed code=\((error as NSError).code)", id: id)
             engine.command("cancel", id: id)
             endSession()
-            status.title = error.localizedDescription
+            statusText = error.localizedDescription
             return
         }
-        status.title = "Recording locally"
+        statusText = "Recording locally"
         diagnose("event=capture_started", id: id)
         play("cabin-call-start")
         draw()
@@ -309,7 +339,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         microphone?.stop()
         microphone = nil
         session?.level = 0
-        status.title = "Finishing dictation"
+        statusText = "Finishing dictation"
         diagnose("event=capture_stopped", id: current.id)
         engine?.command("finish", id: current.id)
         play("cabin-call-stop")
@@ -339,7 +369,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if let delta = event.delta, !delta.isEmpty,
                !(current.mayInsert && current.target.insert(delta, report: reporter(for: current.id))) {
                 markTargetChanged(reason: "insertion_refused")
-                status.title = "Dictation available in Copy Last Dictation"
+                statusText = "Dictation available in Copy Last Dictation"
             }
         case "finished":
             guard event.id == session?.id else { return }
@@ -348,7 +378,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             diagnose("event=dictation_finished recovery=\(recover) engine_recovery=\(event.needsRecovery == true)", id: event.id)
             endSession()
             refreshReadyStatus()
-            if recover { status.title = "Dictation available in Copy Last Dictation" }
+            if recover { statusText = "Dictation available in Copy Last Dictation" }
         case "error":
             if event.id == nil || event.id == session?.id {
                 diagnose("event=engine_error scope=\(event.id == nil ? "engine" : "session")", id: event.id)
@@ -358,7 +388,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if let id = event.id { engine?.command("cancel", id: id) }
                 endSession()
                 if event.id == nil { ready = false }
-                status.title = event.message ?? "The local decoder stopped"
+                statusText = event.message ?? "The local decoder stopped"
             }
         default:
             break
@@ -370,7 +400,7 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
         timer = nil
         session = nil
         nextFrame = nil
-        overlay.drawLevel(0, recording: false, color: color, particles: particles)
+        overlay.drawLevel(0, recording: false, color: models.color, particles: models.particles)
         overlay.orderOut(nil)
     }
 
@@ -400,11 +430,11 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return
         }
         overlay.place(over: nextFrame)
-        overlay.drawLevel(current.level, recording: current.recording, color: color, particles: particles)
+        overlay.drawLevel(current.level, recording: current.recording, color: models.color, particles: models.particles)
     }
 
     private func play(_ name: String) {
-        guard sounds, let url = Bundle.main.url(forResource: name, withExtension: "wav") else { return }
+        guard models.sounds, let url = Bundle.main.url(forResource: name, withExtension: "wav") else { return }
         chime?.stop()
         chime = NSSound(contentsOf: url, byReference: true)
         chime?.volume = 0.55
@@ -412,20 +442,17 @@ private final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func selectColor(_ sender: NSMenuItem) {
-        color = RimColor(rawValue: sender.title) ?? .ice
-        UserDefaults.standard.set(color.rawValue, forKey: "rimColor")
+        models.color = RimColor(rawValue: sender.title) ?? .ice
     }
 
     @objc private func toggleParticles(_ sender: NSMenuItem) {
-        particles.toggle()
-        UserDefaults.standard.set(particles, forKey: "particles")
-        sender.state = particles ? .on : .off
+        models.particles.toggle()
+        sender.state = models.particles ? .on : .off
     }
 
     @objc private func toggleChimes(_ sender: NSMenuItem) {
-        sounds.toggle()
-        UserDefaults.standard.set(!sounds, forKey: "muteChimes")
-        sender.state = sounds ? .on : .off
+        models.sounds.toggle()
+        sender.state = models.sounds ? .on : .off
     }
 
     @objc private func toggleDiagnostics(_ sender: NSMenuItem) {

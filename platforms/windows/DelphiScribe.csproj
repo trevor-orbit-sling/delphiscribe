@@ -13,6 +13,7 @@
     <RootNamespace>DelphiScribe</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../live-english.json" LogicalName="DelphiScribe.live-english.json" />
     <Content Include="../../assets/cabin-call-start.wav" Link="sounds/cabin-call-start.wav" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../assets/cabin-call-stop.wav" Link="sounds/cabin-call-stop.wav" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
